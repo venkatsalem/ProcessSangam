@@ -133,6 +133,7 @@ struct ManagedService {
     pending_batch: Vec<LogLine>,
     stop_requested: bool,
     ready_regex: Option<Regex>,
+    stdin_writer: Option<std::process::ChildStdin>,
 }
 
 impl ManagedService {
@@ -153,6 +154,7 @@ impl ManagedService {
             pending_batch: Vec::new(),
             stop_requested: false,
             ready_regex,
+            stdin_writer: None,
         }
     }
 }
@@ -1868,11 +1870,12 @@ impl ProcessManager {
         }
 
         let stdin_payload = effective_stdin.filter(|s| !s.is_empty());
+        let wants_stdin_pipe = stdin_payload.is_some() || cfg.kind == ProcessKind::Task;
         cmd.current_dir(&cfg.cwd)
             .env_clear()
             .envs(base_env)
             .env("FORCE_COLOR", "1")
-            .stdin(if stdin_payload.is_some() {
+            .stdin(if wants_stdin_pipe {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -1924,6 +1927,7 @@ impl ProcessManager {
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        let mut interactive_stdin: Option<std::process::ChildStdin> = None;
         if let Some(payload) = stdin_payload {
             if let Some(mut stdin_writer) = child.stdin.take() {
                 thread::spawn(move || {
@@ -1936,6 +1940,10 @@ impl ProcessManager {
                     let _ = stdin_writer.flush();
                 });
             }
+        } else if cfg.kind == ProcessKind::Task {
+            // Keep stdin open for one-off commands so interactive prompts (passwords,
+            // confirmations, Kafka console producer input) can be answered from the UI.
+            interactive_stdin = child.stdin.take();
         }
 
         let rt = {
@@ -1949,6 +1957,7 @@ impl ProcessManager {
             };
             svc.active_run = true;
             svc.runtime.pid = Some(pid);
+            svc.stdin_writer = interactive_stdin;
             svc.runtime.clone()
         };
         self.broadcast_runtime(&rt);
@@ -2046,6 +2055,7 @@ impl ProcessManager {
             let stopped_at = now_ms();
             svc.active_run = false;
             svc.exit_signal = None;
+            svc.stdin_writer = None;
             svc.runtime.pid = None;
             svc.runtime.child_pids.clear();
             svc.runtime.detected_ports.clear();
@@ -2273,6 +2283,7 @@ impl ProcessManager {
                 return;
             };
             svc.active_run = false;
+            svc.stdin_writer = None;
             svc.runtime.pid = None;
             svc.runtime.child_pids.clear();
             svc.runtime.detected_ports.clear();
@@ -2325,6 +2336,45 @@ impl ProcessManager {
         self.stop_service(service_id, true);
         thread::sleep(Duration::from_millis(150));
         let _ = self.start_service(service_id, None);
+    }
+
+    pub fn send_stdin(
+        &self,
+        service_id: &str,
+        input: &str,
+        close_after: bool,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Process manager lock failed.".to_owned())?;
+        let Some(svc) = guard.services.iter_mut().find(|s| s.config.id == service_id) else {
+            return Err("Command not found.".to_owned());
+        };
+        if !svc.active_run {
+            return Err("Process is not running.".to_owned());
+        }
+        if !input.is_empty() {
+            let writer = svc
+                .stdin_writer
+                .as_mut()
+                .ok_or_else(|| "This process is not accepting interactive input (stdin is closed).".to_owned())?;
+            let payload = if input.ends_with('\n') || input.ends_with('\r') {
+                input.to_owned()
+            } else {
+                format!("{}\n", input)
+            };
+            writer
+                .write_all(payload.as_bytes())
+                .map_err(|e| format!("Failed to write to stdin: {}", e))?;
+            writer
+                .flush()
+                .map_err(|e| format!("Failed to flush stdin: {}", e))?;
+        }
+        if close_after {
+            svc.stdin_writer = None;
+        }
+        Ok(())
     }
 
     pub fn run_in_terminal(
@@ -2946,5 +2996,88 @@ mod tests {
         manager2.dispose();
         let _ = fs::remove_dir_all(&app_dir);
         let _ = fs::remove_dir_all(&ws_dir);
+    }
+
+    #[test]
+    fn task_accepts_interactive_stdin_until_eof() {
+        let dir = temp_test_dir("interactive");
+        let cwd = dir.to_string_lossy().into_owned();
+        let command = if cfg!(windows) { "more" } else { "cat" };
+        let payload = serde_json::json!([
+            {
+                "id": "task3",
+                "name": "Interactive",
+                "group": "Test",
+                "type": "shell",
+                "command": command,
+                "cwd": cwd,
+                "kind": "task",
+                "shell": "auto"
+            }
+        ]);
+        fs::write(
+            dir.join("services.json"),
+            serde_json::to_string_pretty(&payload).unwrap(),
+        )
+        .unwrap();
+        let manager = ProcessManager::new(dir.clone(), None);
+        let started = manager
+            .start_service("task3", None)
+            .expect("task should start");
+        assert_eq!(started.status, ServiceStatus::Running);
+
+        thread::sleep(Duration::from_millis(200));
+        let mid = manager
+            .get_snapshots()
+            .into_iter()
+            .find(|s| s.config.id == "task3")
+            .unwrap();
+        assert_eq!(
+            mid.runtime.status,
+            ServiceStatus::Running,
+            "task should wait on open stdin"
+        );
+
+        manager
+            .send_stdin("task3", "hello-interactive", false)
+            .expect("write stdin");
+        thread::sleep(Duration::from_millis(150));
+        manager
+            .send_stdin("task3", "", true)
+            .expect("close stdin");
+
+        let mut finished = None;
+        for _ in 0..120 {
+            thread::sleep(Duration::from_millis(50));
+            if let Some(snap) = manager
+                .get_snapshots()
+                .into_iter()
+                .find(|s| s.config.id == "task3")
+            {
+                if matches!(
+                    snap.runtime.status,
+                    ServiceStatus::Stopped | ServiceStatus::Crashed
+                ) {
+                    finished = Some(snap);
+                    break;
+                }
+            }
+        }
+        let snap = finished.expect("task did not finish after EOF");
+        assert_eq!(snap.runtime.exit_code, Some(0));
+        let logs = manager.get_logs("task3");
+        let joined = logs
+            .iter()
+            .map(|l| l.raw.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("hello-interactive"),
+            "expected interactive input in logs, got:\n{}",
+            joined
+        );
+        assert!(manager.send_stdin("task3", "too late", false).is_err());
+        manager.dispose();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

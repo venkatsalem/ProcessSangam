@@ -42,6 +42,11 @@ export interface MultiServiceConsoleApi {
     serviceId: string,
     overrides?: RunOverrides
   ) => Promise<{ ok: boolean; error?: string }>;
+  sendStdin: (
+    serviceId: string,
+    input: string,
+    closeAfter?: boolean
+  ) => Promise<void>;
   stopService: (serviceId: string, force?: boolean) => Promise<void>;
   restartService: (serviceId: string) => Promise<void>;
   clearLogs: (serviceId: string) => Promise<void>;

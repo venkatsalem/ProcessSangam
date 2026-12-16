@@ -182,6 +182,10 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
       });
     },
 
+    sendStdin(serviceId: string, input: string, closeAfter?: boolean) {
+      return invoke<void>('send_stdin', { serviceId, input, closeAfter });
+    },
+
     stopService(serviceId: string, force?: boolean) {
       return invoke<void>('stop_service', { serviceId, force });
     },

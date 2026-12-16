@@ -2367,3 +2367,50 @@ textarea {
   font-family: var(--font-ui);
   font-size: 0.77rem;
 }
+
+/* Interactive stdin bar for running commands */
+.console-stdin-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  background: var(--bg-panel);
+  border-bottom: 1px solid var(--border);
+}
+
+.stdin-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  font-size: 0.846rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--accent);
+}
+
+.stdin-input {
+  flex: 1;
+  min-width: 0;
+  padding: 5px 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--bg-root);
+  outline: none;
+  font-size: 0.923rem;
+}
+
+.stdin-input:focus {
+  border-color: var(--accent);
+}
+
+.stdin-error {
+  flex-shrink: 1;
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--red);
+  font-size: 0.846rem;
+}

@@ -188,6 +188,18 @@ fn run_in_terminal(
 }
 
 #[tauri::command]
+fn send_stdin(
+    state: State<'_, AppRuntimeState>,
+    service_id: String,
+    input: String,
+    close_after: Option<bool>,
+) -> Result<(), String> {
+    state
+        .manager
+        .send_stdin(&service_id, &input, close_after.unwrap_or(false))
+}
+
+#[tauri::command]
 async fn stop_service(
     state: State<'_, AppRuntimeState>,
     service_id: String,
@@ -479,6 +491,7 @@ pub fn run() {
             reorder_service,
             start_service,
             run_in_terminal,
+            send_stdin,
             stop_service,
             restart_service,
             clear_logs,

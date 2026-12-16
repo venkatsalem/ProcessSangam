@@ -24,6 +24,7 @@ import {
   Play,
   RotateCw,
   Search,
+  Send,
   Skull,
   Square,
   Terminal,
@@ -135,6 +136,9 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [stdinValue, setStdinValue] = useState('');
+  const [stdinSending, setStdinSending] = useState(false);
+  const [stdinError, setStdinError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -166,6 +170,8 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
     setActiveMatchIdx(0);
     setContextMenu(null);
     lastLogCountRef.current = 0;
+    setStdinValue('');
+    setStdinError(null);
   }, [serviceId]);
 
   useEffect(() => {
@@ -482,6 +488,24 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
     : runtime.status;
   const dotState = isTask ? taskState : runtime.status;
   const taskParamCount = isTask ? extractConfigParams(config).length : 0;
+
+  const submitStdin = async (closeAfter: boolean) => {
+    if (!isTask || !isActive) return;
+    setStdinSending(true);
+    setStdinError(null);
+    try {
+      await window.serviceConsole.sendStdin(
+        config.id,
+        closeAfter ? '' : stdinValue,
+        closeAfter
+      );
+      if (!closeAfter) setStdinValue('');
+    } catch (err) {
+      setStdinError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStdinSending(false);
+    }
+  };
 
   return (
     <main className="console-pane">
@@ -890,6 +914,54 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Interactive stdin bar for running one-off commands */}
+      {isTask && isActive && (
+        <div className="console-stdin-bar">
+          <span className="stdin-label" title="Send input to the running process">
+            <Terminal size={12} />
+            Stdin
+          </span>
+          <input
+            type="text"
+            className="stdin-input mono-input"
+            value={stdinValue}
+            onChange={(e) => {
+              setStdinValue(e.target.value);
+              if (stdinError) setStdinError(null);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+                e.preventDefault();
+                void submitStdin(false);
+              }
+            }}
+            placeholder="Type a response and press Enter (e.g. password, confirmation, Kafka message)..."
+            spellCheck={false}
+            autoComplete="off"
+          />
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={stdinSending}
+            onClick={() => void submitStdin(false)}
+            title="Send this line to the process's stdin (Enter)"
+          >
+            <Send size={11} />
+            Send
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            disabled={stdinSending}
+            onClick={() => void submitStdin(true)}
+            title="Close stdin and send EOF (Ctrl+D equivalent)"
+          >
+            EOF
+          </button>
+          {stdinError && <span className="stdin-error">{stdinError}</span>}
+        </div>
+      )}
 
       {/* Find / Grep Bar */}
       {searchOpen && (

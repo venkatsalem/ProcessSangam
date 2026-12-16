@@ -15,6 +15,10 @@ export type ServiceStatus =
 
 export type LogLevel = 'info' | 'warn' | 'error' | 'debug' | 'system';
 
+export type ProcessKind = 'service' | 'task';
+
+export type ShellKind = 'auto' | 'powershell' | 'cmd' | 'bash' | 'zsh' | 'sh';
+
 export interface AnsiSpan {
   text: string;
   fg?: string;
@@ -51,6 +55,20 @@ export interface ServiceConfig {
   startupDelayMs?: number;
   autoScrollDefault?: boolean;
   order?: number;
+  kind?: ProcessKind;
+  description?: string;
+  shell?: ShellKind;
+  scriptPath?: string;
+  stdinTemplate?: string;
+  confirmBeforeRun?: boolean;
+  dangerous?: boolean;
+  clearLogsOnRun?: boolean;
+}
+
+export interface RunOverrides {
+  command?: string;
+  stdinInput?: string;
+  env?: Record<string, string>;
 }
 
 export interface ServiceRuntimeState {
@@ -81,6 +99,8 @@ export interface DiscoveredServiceCandidate {
   cwd: string;
   ports?: number[];
   sourceFile: string;
+  kind?: ProcessKind;
+  scriptPath?: string;
 }
 
 export interface LogBatchEvent {

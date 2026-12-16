@@ -26,6 +26,16 @@ When working on multi-service applications, juggling half a dozen terminal tabs�
 - **Live PID & Port Tracking:** Displays shell and child PIDs (click to copy), live listening TCP ports, uptime, unread error badges, and a 1-click **Kill Port** button to clear stuck ports.
 - **Reliable Process Tree Cleanup:** Stops the whole process tree so background `java` / `node` processes do not linger: on Windows via `taskkill /T /F` plus child/port PID cleanup, on macOS and Linux by signalling the service's process group (`SIGTERM`, then `SIGKILL`).
 
+### Reusable Commands & Scripts (One-Off Tasks)
+- **Services vs. Commands:** The sidebar has separate **Services** and **Commands** tabs. Commands (one-off tasks like deleting a dev database, sending a Kafka message, or running a maintenance script) live in the same per-workspace config as services, but **Start All**, **Start Selected**, **Start Group**, and **Stop All** never launch them.
+- **Inline Commands or Script Files:** Save an inline command/script or browse to a `.ps1`, `.sh`, `.zsh`, `.bat`, `.cmd`, `.py`, or `.js` file with optional arguments. Multi-line PowerShell/Bash scripts are preserved as-is instead of being chained with `&&`.
+- **Cross-Platform Shells (Windows & macOS/Linux):** Choose **Auto**, **PowerShell** (`pwsh` → Windows PowerShell fallback), **CMD**, **Bash** (Git Bash on Windows), **Zsh**, or **sh**. Auto detects the runner from the script extension and keeps the platform default for inline commands.
+- **Parameters, Stdin & Pre-Run Review:** Use `{{name}}` or `{{name:default}}` placeholders in the command, stdin payload, or environment values. Commands with parameters, a stdin payload, a confirmation flag, or a destructive flag open a **Run Command** modal with inputs, editable resolved command/stdin, and a live **Run in Terminal** escape hatch. Stdin is piped to the child and closed on EOF (handy for `kafka-console-producer`, SQL scripts, etc.).
+- **One-Click Run & Results:** Run commands with no inputs in one click. The console header shows **READY / RUNNING / SUCCEEDED / FAILED**, last-run duration, exit code, shell badge, and description; **Clear previous output on each run**, **Confirm before running**, and **Mark as destructive** are configurable per command.
+- **Quick Command Palette (`Ctrl+K` / `⌘K`):** Fuzzy-search workspace commands by name, group, description, shell, or script; press `Enter` to run, or `Shift+Enter` to open with edits.
+- **Script Discovery:** **Scan Folder** now also discovers local `.ps1`, `.sh`, `.zsh`, `.bat`, and `.cmd` scripts as importable Commands (up to 3 levels deep).
+- **Run Metadata in localStorage:** Last-run summaries and per-command parameter history are stored locally so running commands never dirties your Git-tracked `processsangam.json`.
+
 ### IntelliJ-Style Console Viewer
 - **Virtualized 60fps Viewport:** Handles up to 25,000 buffered log lines per service with ANSI color rendering, optional timestamps (hidden by default; toggle with **Time**), and soft line wrapping (**Wrap**).
 - **Smart Auto-Scroll & Scroll Lock:** Follows the latest output automatically, pauses when you scroll up to inspect an error (with a floating **Jump to Bottom** button), or locks explicitly via **Auto-Scroll / Scroll Locked**.
@@ -96,7 +106,7 @@ npm run clean -- --keep-rust       # Remove dist/ bundles while keeping Rust tar
 
 The `.app` bundle built locally under `src-tauri/target/release/bundle/macos/ProcessSangam.app` is unsigned by default, so the first launch may require right-click → **Open**.
 
-Services run through `/bin/sh` with the environment of your login shell (`PATH`, `JAVA_HOME`, nvm, SDKMAN, …), so commands work the same as in Terminal even when the app is launched from Finder or the Dock. In multi-line commands, end a line with `\` to continue it (Windows uses `^`).
+Services use the environment of your login shell (`PATH`, `JAVA_HOME`, nvm, SDKMAN, …) on macOS/Linux, so commands work the same as in Terminal even when the app is launched from Finder or the Dock. Auto-shell inline services keep the platform default (CMD on Windows, `/bin/sh` on macOS/Linux) and chain multi-line commands with `&&` (line continuation `\` on macOS/Linux, `^` on Windows). Commands can explicitly select PowerShell, CMD, Bash (Git Bash on Windows), Zsh, or sh to run full multi-line scripts unchanged.
 
 ---
 

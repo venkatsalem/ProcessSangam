@@ -17,6 +17,7 @@ import {
   Clock,
   Copy,
   Download,
+  Edit3,
   ExternalLink,
   Filter,
   Lock,
@@ -25,12 +26,22 @@ import {
   Search,
   Skull,
   Square,
+  Terminal,
   Trash2,
   Unlock,
   WrapText,
   X
 } from 'lucide-react';
-import { LogLine, ServiceSnapshot } from '../../shared/types';
+import { LogLine, ServiceConfig, ServiceSnapshot } from '../../shared/types';
+import {
+  commandPreview,
+  extractConfigParams,
+  formatDurationMs,
+  getTaskState,
+  isTaskConfig,
+  shellBadgeLabel,
+  taskStateLabel
+} from '../utils/commandTemplate';
 import { shortcutLabel } from '../utils/platform';
 
 interface ConsolePaneProps {
@@ -47,6 +58,9 @@ interface ConsolePaneProps {
   onKillPort: (port: number) => void;
   onCopyText: (text: string, label: string) => void;
   onSaveLog: (serviceName: string, content: string) => void;
+  onRunWithEdits?: (id: string) => void;
+  onRunInTerminal?: (id: string) => void;
+  onEditCommand?: (config: ServiceConfig) => void;
 }
 
 type LevelFilter = 'all' | 'errors' | 'warn_err';
@@ -102,7 +116,10 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   onPopout,
   onKillPort,
   onCopyText,
-  onSaveLog
+  onSaveLog,
+  onRunWithEdits,
+  onRunInTerminal,
+  onEditCommand
 }) => {
   const [scrollLocked, setScrollLocked] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
@@ -432,6 +449,8 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   }
 
   const { config, runtime } = snapshot;
+  const isTask = isTaskConfig(config);
+  const taskState = getTaskState(runtime);
   const isActive =
     runtime.status === 'running' || runtime.status === 'starting';
   const isStopping = runtime.status === 'stopping';
@@ -446,6 +465,23 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
     runtime.detectedPorts.length > 0
       ? runtime.detectedPorts
       : config.ports ?? [];
+  const runDurationMs =
+    runtime.startedAt !== null
+      ? (runtime.stoppedAt ?? nowTick) - runtime.startedAt
+      : null;
+  const badgeState = isTask
+    ? taskState === 'failed'
+      ? 'crashed'
+      : taskState === 'succeeded'
+        ? 'succeeded'
+        : taskState === 'running'
+          ? 'running'
+          : taskState === 'stopping'
+            ? 'stopping'
+            : 'stopped'
+    : runtime.status;
+  const dotState = isTask ? taskState : runtime.status;
+  const taskParamCount = isTask ? extractConfigParams(config).length : 0;
 
   return (
     <main className="console-pane">
@@ -453,24 +489,58 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
       <div className="console-header">
         <div className="console-title-group">
           <div className="console-title-row">
-            <span className={`status-dot dot-${runtime.status}`} />
+            <span className={`status-dot dot-${dotState}`} />
             <h2 className="console-service-name">{config.name}</h2>
-            <span className={`status-badge badge-${runtime.status}`}>
-              {runtime.status.toUpperCase()}
+            <span className={`status-badge badge-${badgeState}`}>
+              {isTask
+                ? taskStateLabel(taskState, runtime)
+                : runtime.status.toUpperCase()}
             </span>
-            <span className={`type-badge type-${config.type}`}>
-              {config.type}
-            </span>
+            {isTask ? (
+              <span className="task-shell-badge">
+                {shellBadgeLabel(config)}
+              </span>
+            ) : (
+              <span className={`type-badge type-${config.type}`}>
+                {config.type}
+              </span>
+            )}
+            {isTask && config.dangerous && (
+              <span className="task-danger-badge" title="Destructive / high-risk command">
+                <AlertTriangle size={12} />
+                high-risk
+              </span>
+            )}
           </div>
 
           <div className="console-meta-row">
-            <span className="mono-text meta-cmd" title={config.command}>
-              {config.command}
+            <span
+              className="mono-text meta-cmd"
+              title={
+                isTask
+                  ? [
+                      config.scriptPath ? `Script: ${config.scriptPath}` : '',
+                      config.command ? `Args/Command: ${config.command}` : ''
+                    ]
+                      .filter(Boolean)
+                      .join('\n')
+                  : config.command
+              }
+            >
+              {isTask ? commandPreview(config) : config.command}
             </span>
             <span className="meta-sep">·</span>
             <span className="meta-cwd" title={config.cwd}>
               {config.cwd}
             </span>
+            {isTask && config.description && (
+              <>
+                <span className="meta-sep">·</span>
+                <span className="meta-desc" title={config.description}>
+                  {config.description}
+                </span>
+              </>
+            )}
           </div>
         </div>
 
@@ -493,7 +563,13 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
             </button>
           )}
 
-          {displayPorts.map((port) => {
+          {isTask && taskParamCount > 0 && (
+            <span className="meta-chip" title="Template parameters">
+              {`{{${taskParamCount}}} params`}
+            </span>
+          )}
+
+          {!isTask && displayPorts.map((port) => {
             const isLive = runtime.detectedPorts.includes(port);
             return (
               <div key={port} className="port-chip-group">
@@ -525,9 +601,77 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
               {formatDuration(runtime.startedAt, nowTick)}
             </span>
           )}
+          {isTask && !isActive && runDurationMs !== null && (
+            <span className="meta-chip" title="Last run duration">
+              <Clock size={11} />
+              {formatDurationMs(runDurationMs)}
+            </span>
+          )}
 
           <div className="btn-group">
-            {!isActive && !isStopping ? (
+            {isTask ? (
+              <>
+                {!isActive && !isStopping ? (
+                  <>
+                    <button
+                      type="button"
+                      className={`btn ${config.dangerous ? 'btn-danger' : 'btn-start'}`}
+                      onClick={() => onStart(config.id)}
+                    >
+                      <Play size={14} />
+                      {runtime.startedAt !== null ? 'Run Again' : 'Run'}
+                    </button>
+                    {onRunWithEdits && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary"
+                        onClick={() => onRunWithEdits(config.id)}
+                        title="Edit parameters, command, or stdin before running"
+                      >
+                        <Edit3 size={14} />
+                        Run with Edits
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-stop"
+                    onClick={() => onStop(config.id, isStopping)}
+                    title={
+                      isStopping
+                        ? 'Force stop command tree'
+                        : 'Stop command'
+                    }
+                  >
+                    <Square size={13} />
+                    {isStopping ? 'Force Kill' : 'Stop'}
+                  </button>
+                )}
+                {!isActive && onRunInTerminal && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => onRunInTerminal(config.id)}
+                    title="Run this command in an external terminal window"
+                  >
+                    <Terminal size={14} />
+                    Terminal
+                  </button>
+                )}
+                {onEditCommand && (
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => onEditCommand(config)}
+                    title="Edit saved command definition"
+                  >
+                    <Edit3 size={14} />
+                    Edit
+                  </button>
+                )}
+              </>
+            ) : !isActive && !isStopping ? (
               <button
                 type="button"
                 className="btn btn-start"
@@ -915,7 +1059,9 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
           {filteredLogs.length === 0 ? (
             <div className="console-placeholder">
               {logs.length === 0
-                ? 'No console output yet. Click Start to launch this process.'
+                ? isTask
+                  ? 'No output yet. Click Run to execute this command.'
+                  : 'No console output yet. Click Start to launch this process.'
                 : 'No lines match the current filter.'}
             </div>
           ) : (

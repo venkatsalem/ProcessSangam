@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -21,12 +21,14 @@ use tauri::{AppHandle, Emitter};
 
 use crate::ansi_parser::{classify_log_level, is_stack_trace_continuation, parse_ansi_line};
 use crate::shell_ops::{
-    backup_unreadable_file, load_login_shell_env, normalize_shell_command, write_file_atomic,
+    backup_unreadable_file, build_launch_spec, build_terminal_spec, launch_in_terminal,
+    load_login_shell_env, write_file_atomic,
 };
 use crate::types::{
-    ConfigStorageState, KillPortResult, LogBatchEvent, LogClearedEvent, LogLevel, LogLine,
-    LogStream, ServiceConfig, ServiceRuntimeState, ServiceSnapshot, ServiceStatus, ServiceType,
-    StorageMode, UpsertServiceInput, WorkspaceSwitchResult,
+    ActionResult, ConfigStorageState, KillPortResult, LogBatchEvent, LogClearedEvent, LogLevel,
+    LogLine, LogStream, ProcessKind, RunOverrides, ServiceConfig, ServiceRuntimeState,
+    ServiceSnapshot, ServiceStatus, ServiceType, ShellKind, StorageMode, UpsertServiceInput,
+    WorkspaceSwitchResult,
 };
 
 mod once_cell_helper {
@@ -767,6 +769,9 @@ impl ProcessManager {
                 .services
                 .iter()
                 .filter_map(|s| {
+                    if s.config.kind == ProcessKind::Task {
+                        return None;
+                    }
                     let pid = s.runtime.pid?;
                     if s.active_run
                         && !s.stop_requested
@@ -876,6 +881,54 @@ impl ProcessManager {
         }
     }
 
+    fn resolve_loaded_path(storage: &ConfigStorageState, raw_path: &str) -> Option<String> {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let pb = Path::new(trimmed);
+        if storage.mode == StorageMode::Workspace && !pb.is_absolute() {
+            if let Some(ref root) = storage.workspace_root {
+                return Some(
+                    resolve_abs(&Path::new(root).join(pb))
+                        .to_string_lossy()
+                        .into_owned(),
+                );
+            }
+        }
+        Some(trimmed.to_owned())
+    }
+
+    fn serialize_saved_path(storage: &ConfigStorageState, abs_path: &str) -> String {
+        if storage.mode != StorageMode::Workspace {
+            return abs_path.to_owned();
+        }
+        if let Some(ref root) = storage.workspace_root {
+            relativize_cwd(abs_path, root)
+        } else {
+            abs_path.to_owned()
+        }
+    }
+
+    fn default_task_cwd(storage: &ConfigStorageState, script_path: Option<&str>) -> String {
+        if storage.mode == StorageMode::Workspace {
+            if let Some(ref root) = storage.workspace_root {
+                if !root.trim().is_empty() {
+                    return root.clone();
+                }
+            }
+        }
+        if let Some(sp) = script_path {
+            if let Some(parent) = Path::new(sp).parent() {
+                let parent_str = parent.to_string_lossy();
+                if !parent_str.trim().is_empty() {
+                    return parent_str.into_owned();
+                }
+            }
+        }
+        ".".to_owned()
+    }
+
     fn load_configs_locked(inner: &mut ProcessManagerInner) {
         inner.services.clear();
         inner.storage_state.load_warning = None;
@@ -931,10 +984,32 @@ impl ProcessManager {
         };
 
         for mut cfg in list {
-            if cfg.id.is_empty() || cfg.name.is_empty() || cfg.command.is_empty() || cfg.cwd.is_empty() {
+            let has_script = cfg
+                .script_path
+                .as_deref()
+                .map(|sp| !sp.trim().is_empty())
+                .unwrap_or(false);
+            if cfg.id.is_empty()
+                || cfg.name.is_empty()
+                || (cfg.command.trim().is_empty() && !has_script)
+            {
                 continue;
             }
-            cfg.cwd = Self::resolve_loaded_cwd(&inner.storage_state, &cfg.cwd);
+            if let Some(sp) = cfg.script_path.take() {
+                cfg.script_path = Self::resolve_loaded_path(&inner.storage_state, &sp);
+            }
+            if cfg.cwd.trim().is_empty() {
+                if cfg.kind == ProcessKind::Task {
+                    cfg.cwd = Self::default_task_cwd(
+                        &inner.storage_state,
+                        cfg.script_path.as_deref(),
+                    );
+                } else {
+                    continue;
+                }
+            } else {
+                cfg.cwd = Self::resolve_loaded_cwd(&inner.storage_state, &cfg.cwd);
+            }
             inner.services.push(ManagedService::new(cfg));
         }
     }
@@ -959,6 +1034,17 @@ impl ProcessManager {
             .map(|s| {
                 let mut c = s.config.clone();
                 c.cwd = Self::serialize_saved_cwd(&inner.storage_state, &c.cwd);
+                if let Some(sp) = c.script_path.take() {
+                    let trimmed = sp.trim();
+                    if trimmed.is_empty() {
+                        c.script_path = None;
+                    } else {
+                        c.script_path = Some(Self::serialize_saved_path(
+                            &inner.storage_state,
+                            trimmed,
+                        ));
+                    }
+                }
                 c
             })
             .collect();
@@ -1236,6 +1322,41 @@ impl ProcessManager {
             let fallback_order = existing_idx
                 .and_then(|i| guard.services[i].config.order)
                 .unwrap_or(guard.services.len() as u32);
+            let existing_kind = existing_idx
+                .map(|i| guard.services[i].config.kind)
+                .unwrap_or(ProcessKind::Service);
+            let existing_shell = existing_idx
+                .map(|i| guard.services[i].config.shell)
+                .unwrap_or(ShellKind::Auto);
+            let kind = input.kind.unwrap_or(existing_kind);
+            let mut cwd = input.cwd.trim().to_owned();
+            let script_path = input
+                .script_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|sp| {
+                    let pb = Path::new(sp);
+                    if pb.is_absolute() {
+                        normalize_components(pb).to_string_lossy().into_owned()
+                    } else if guard.storage_state.mode == StorageMode::Workspace {
+                        if let Some(ref root) = guard.storage_state.workspace_root {
+                            return resolve_abs(&Path::new(root).join(pb))
+                                .to_string_lossy()
+                                .into_owned();
+                        }
+                        sp.to_owned()
+                    } else if !cwd.is_empty() {
+                        resolve_abs(&Path::new(&cwd).join(pb))
+                            .to_string_lossy()
+                            .into_owned()
+                    } else {
+                        sp.to_owned()
+                    }
+                });
+            if cwd.is_empty() && kind == ProcessKind::Task {
+                cwd = Self::default_task_cwd(&guard.storage_state, script_path.as_deref());
+            }
 
             let cfg = ServiceConfig {
                 id,
@@ -1249,7 +1370,7 @@ impl ProcessManager {
                     .to_owned(),
                 service_type: input.service_type.unwrap_or(ServiceType::Shell),
                 command: input.command.trim().to_owned(),
-                cwd: input.cwd.trim().to_owned(),
+                cwd,
                 env: input.env.filter(|m| !m.is_empty()),
                 ports: input.ports.filter(|p| !p.is_empty()),
                 ready_pattern: input
@@ -1261,6 +1382,21 @@ impl ProcessManager {
                 startup_delay_ms: input.startup_delay_ms,
                 auto_scroll_default: Some(input.auto_scroll_default.unwrap_or(true)),
                 order: Some(input.order.unwrap_or(fallback_order)),
+                kind,
+                description: input
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                shell: input.shell.unwrap_or(existing_shell),
+                script_path,
+                stdin_template: input
+                    .stdin_template
+                    .filter(|s| !s.trim().is_empty()),
+                confirm_before_run: input.confirm_before_run,
+                dangerous: input.dangerous,
+                clear_logs_on_run: input.clear_logs_on_run,
             };
 
             let (snap, rt_opt) = if let Some(idx) = existing_idx {
@@ -1424,9 +1560,14 @@ impl ProcessManager {
         }
 
         for raw in configs {
+            let has_script = raw
+                .script_path
+                .as_deref()
+                .map(|sp| !sp.trim().is_empty())
+                .unwrap_or(false);
             if raw.name.trim().is_empty()
-                || raw.command.trim().is_empty()
-                || raw.cwd.trim().is_empty()
+                || (raw.command.trim().is_empty() && !has_script)
+                || (raw.cwd.trim().is_empty() && raw.kind != ProcessKind::Task)
             {
                 continue;
             }
@@ -1447,6 +1588,14 @@ impl ProcessManager {
                 startup_delay_ms: raw.startup_delay_ms,
                 auto_scroll_default: raw.auto_scroll_default,
                 order: None,
+                kind: Some(raw.kind),
+                description: raw.description,
+                shell: Some(raw.shell),
+                script_path: raw.script_path,
+                stdin_template: raw.stdin_template,
+                confirm_before_run: raw.confirm_before_run,
+                dangerous: raw.dangerous,
+                clear_logs_on_run: raw.clear_logs_on_run,
             });
         }
         self.get_snapshots()
@@ -1467,6 +1616,9 @@ impl ProcessManager {
                 .map(|s| {
                     let mut c = s.config.clone();
                     c.cwd = relativize_cwd(&c.cwd, &base_dir);
+                    if let Some(sp) = c.script_path.as_deref() {
+                        c.script_path = Some(relativize_cwd(sp, &base_dir));
+                    }
                     c
                 })
                 .collect();
@@ -1499,6 +1651,16 @@ impl ProcessManager {
                     .to_string_lossy()
                     .into_owned();
             }
+            if let Some(sp) = item.script_path.as_ref() {
+                let spb = Path::new(sp);
+                if !sp.trim().is_empty() && !spb.is_absolute() {
+                    item.script_path = Some(
+                        resolve_abs(&base_dir.join(spb))
+                            .to_string_lossy()
+                            .into_owned(),
+                    );
+                }
+            }
         }
         Ok(self.import_configs(list, false))
     }
@@ -1526,8 +1688,14 @@ impl ProcessManager {
         self.broadcast_runtime(&runtime);
     }
 
-    pub fn start_service(self: &Arc<Self>, service_id: &str) -> Option<ServiceRuntimeState> {
-        let (cfg, gen, exit_sig, already_rt) = {
+    pub fn start_service(
+        self: &Arc<Self>,
+        service_id: &str,
+        overrides: Option<RunOverrides>,
+    ) -> Option<ServiceRuntimeState> {
+        let overrides = overrides.unwrap_or_default();
+        let mut emit_log_cleared = false;
+        let (cfg, effective_command, effective_stdin, gen, exit_sig) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let svc = guard.services.iter_mut().find(|s| s.config.id == service_id)?;
 
@@ -1563,11 +1731,26 @@ impl ProcessManager {
                 return Some(rt);
             }
 
+            let should_clear = svc
+                .config
+                .clear_logs_on_run
+                .unwrap_or(svc.config.kind == ProcessKind::Task);
+            if should_clear {
+                svc.logs.clear();
+                svc.pending_batch.clear();
+                svc.active_error_block_id = None;
+                svc.runtime.error_count = 0;
+                svc.runtime.warn_count = 0;
+                svc.runtime.line_count = 0;
+                emit_log_cleared = true;
+            }
+
             svc.generation = svc.generation.wrapping_add(1);
             let gen = svc.generation;
             let exit_sig = ExitSignal::new();
             svc.stop_requested = false;
-            svc.runtime.status = if svc.config.ready_pattern.is_some() {
+            let wants_ready = svc.config.kind != ProcessKind::Task && svc.config.ready_pattern.is_some();
+            svc.runtime.status = if wants_ready {
                 ServiceStatus::Starting
             } else {
                 ServiceStatus::Running
@@ -1579,11 +1762,42 @@ impl ProcessManager {
             svc.runtime.detected_ports.clear();
             svc.exit_signal = Some(exit_sig.clone());
 
-            (svc.config.clone(), gen, exit_sig, None::<ServiceRuntimeState>)
+            let effective_command = overrides
+                .command
+                .clone()
+                .unwrap_or_else(|| svc.config.command.clone());
+            let effective_stdin = overrides
+                .stdin_input
+                .clone()
+                .or_else(|| svc.config.stdin_template.clone());
+            (
+                svc.config.clone(),
+                effective_command,
+                effective_stdin,
+                gen,
+                exit_sig,
+            )
         };
 
-        let _ = already_rt;
-        let resolved_command = normalize_shell_command(&cfg.command);
+        if emit_log_cleared {
+            self.emit_event(
+                "process:logCleared",
+                LogClearedEvent {
+                    service_id: service_id.to_owned(),
+                },
+            );
+        }
+
+        let script_path = cfg
+            .script_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let display_cmd = match script_path {
+            Some(sp) if effective_command.trim().is_empty() => sp.to_owned(),
+            Some(sp) => format!("{} {}", sp, effective_command),
+            None => effective_command.clone(),
+        };
 
         {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1592,43 +1806,84 @@ impl ProcessManager {
                 .iter_mut()
                 .find(|s| s.config.id == cfg.id && s.generation == gen)
             {
+                let verb = if cfg.kind == ProcessKind::Task {
+                    "Running"
+                } else {
+                    "Starting"
+                };
                 let banner = format!(
-                    "[processsangam] Starting \"{}\" in {}\n> {}",
-                    cfg.name, cfg.cwd, resolved_command
+                    "[processsangam] {} \"{}\" in {}\n> {}",
+                    verb, cfg.name, cfg.cwd, display_cmd
                 );
                 Self::append_system_line_locked(svc, &banner, false);
             }
         }
 
-        let base_env = SHELL_ENV_CACHE.get(load_login_shell_env);
-        let mut cmd = if cfg!(windows) {
-            let mut c = Command::new("cmd.exe");
-            c.args(["/d", "/s", "/c", &resolved_command]);
-            #[cfg(windows)]
-            c.creation_flags(CREATE_NO_WINDOW);
-            c
-        } else {
-            let mut c = Command::new("/bin/sh");
-            c.args(["-c", &resolved_command]);
-            #[cfg(unix)]
-            unsafe {
-                c.pre_exec(|| {
-                    libc::setsid();
-                    Ok(())
-                });
+        let spec = match build_launch_spec(&cfg, &effective_command) {
+            Ok(spec) => spec,
+            Err(err) => {
+                let rt = {
+                    let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(svc) = guard
+                        .services
+                        .iter_mut()
+                        .find(|s| s.config.id == cfg.id && s.generation == gen)
+                    {
+                        Self::append_system_line_locked(
+                            svc,
+                            &format!("[processsangam] Launch error: {}", err),
+                            true,
+                        );
+                        svc.runtime.status = ServiceStatus::Crashed;
+                        svc.runtime.exit_code = Some(-1);
+                        svc.runtime.pid = None;
+                        svc.runtime.child_pids.clear();
+                        svc.runtime.detected_ports.clear();
+                        svc.runtime.stopped_at = Some(now_ms());
+                        svc.active_run = false;
+                        svc.exit_signal = None;
+                        Some(svc.runtime.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(ref r) = rt {
+                    self.broadcast_runtime(r);
+                }
+                return rt;
             }
-            c
         };
 
+        let base_env = SHELL_ENV_CACHE.get(load_login_shell_env);
+        let mut cmd = Command::new(&spec.program);
+        cmd.args(&spec.args);
+        #[cfg(windows)]
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+
+        let stdin_payload = effective_stdin.filter(|s| !s.is_empty());
         cmd.current_dir(&cfg.cwd)
             .env_clear()
             .envs(base_env)
             .env("FORCE_COLOR", "1")
-            .stdin(Stdio::null())
+            .stdin(if stdin_payload.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
         if let Some(ref extra_env) = cfg.env {
+            cmd.envs(extra_env);
+        }
+        if let Some(ref extra_env) = overrides.env {
             cmd.envs(extra_env);
         }
 
@@ -1669,6 +1924,19 @@ impl ProcessManager {
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
+        if let Some(payload) = stdin_payload {
+            if let Some(mut stdin_writer) = child.stdin.take() {
+                thread::spawn(move || {
+                    let data = if payload.ends_with('\n') {
+                        payload
+                    } else {
+                        format!("{}\n", payload)
+                    };
+                    let _ = stdin_writer.write_all(data.as_bytes());
+                    let _ = stdin_writer.flush();
+                });
+            }
+        }
 
         let rt = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -1692,7 +1960,9 @@ impl ProcessManager {
             self.spawn_stream_reader(cfg.id.clone(), gen, err, LogStream::Stderr);
         }
         self.spawn_exit_waiter(cfg.id.clone(), gen, child, exit_sig);
-        self.kick_poller_after_delay(1200);
+        if cfg.kind == ProcessKind::Service {
+            self.kick_poller_after_delay(1200);
+        }
 
         Some(rt)
     }
@@ -1773,12 +2043,13 @@ impl ProcessManager {
             };
 
             let was_stopped = svc.stop_requested;
+            let stopped_at = now_ms();
             svc.active_run = false;
             svc.exit_signal = None;
             svc.runtime.pid = None;
             svc.runtime.child_pids.clear();
             svc.runtime.detected_ports.clear();
-            svc.runtime.stopped_at = Some(now_ms());
+            svc.runtime.stopped_at = Some(stopped_at);
             svc.runtime.exit_code = Some(code.unwrap_or(if was_stopped { 0 } else { -1 }));
             svc.runtime.status = if was_stopped || code == Some(0) {
                 ServiceStatus::Stopped
@@ -1792,11 +2063,16 @@ impl ProcessManager {
             let sig_label = signal_name
                 .map(|s| format!(", signal={}", s))
                 .unwrap_or_default();
+            let dur_label = svc
+                .runtime
+                .started_at
+                .map(|st| format!(", {:.2}s", stopped_at.saturating_sub(st) as f64 / 1000.0))
+                .unwrap_or_default();
             Self::append_system_line_locked(
                 svc,
                 &format!(
-                    "[processsangam] Process exited (code={}{})",
-                    code_label, sig_label
+                    "[processsangam] Process exited (code={}{}{})",
+                    code_label, sig_label, dur_label
                 ),
                 svc.runtime.status == ServiceStatus::Crashed,
             );
@@ -2048,7 +2324,49 @@ impl ProcessManager {
     pub fn restart_service(self: &Arc<Self>, service_id: &str) {
         self.stop_service(service_id, true);
         thread::sleep(Duration::from_millis(150));
-        let _ = self.start_service(service_id);
+        let _ = self.start_service(service_id, None);
+    }
+
+    pub fn run_in_terminal(
+        &self,
+        service_id: &str,
+        overrides: Option<RunOverrides>,
+    ) -> ActionResult {
+        let overrides = overrides.unwrap_or_default();
+        let cfg = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.services.iter().find(|s| s.config.id == service_id) {
+                Some(s) => s.config.clone(),
+                None => {
+                    return ActionResult {
+                        ok: false,
+                        error: Some("Command or service not found.".to_owned()),
+                    }
+                }
+            }
+        };
+        let effective_command = overrides
+            .command
+            .clone()
+            .unwrap_or_else(|| cfg.command.clone());
+        let spec = match build_terminal_spec(&cfg, &effective_command) {
+            Ok(spec) => spec,
+            Err(err) => {
+                return ActionResult {
+                    ok: false,
+                    error: Some(err),
+                }
+            }
+        };
+        let base_env = SHELL_ENV_CACHE.get(load_login_shell_env);
+        let mut env_map = base_env.clone();
+        if let Some(ref extra) = cfg.env {
+            env_map.extend(extra.clone());
+        }
+        if let Some(ref extra) = overrides.env {
+            env_map.extend(extra.clone());
+        }
+        launch_in_terminal(&cfg.cwd, &spec, &env_map)
     }
 
     pub fn start_group(self: &Arc<Self>, group_name: &str) {
@@ -2057,13 +2375,15 @@ impl ProcessManager {
             guard
                 .services
                 .iter()
-                .filter(|s| s.config.group == group_name)
+                .filter(|s| {
+                    s.config.group == group_name && s.config.kind == ProcessKind::Service
+                })
                 .map(|s| (s.config.id.clone(), s.config.startup_delay_ms))
                 .collect()
         };
 
         for (id, delay) in items {
-            let _ = self.start_service(&id);
+            let _ = self.start_service(&id, None);
             if let Some(ms) = delay.filter(|&d| d > 0) {
                 thread::sleep(Duration::from_millis(ms));
             }
@@ -2076,7 +2396,11 @@ impl ProcessManager {
             guard
                 .services
                 .iter()
-                .filter(|s| s.config.group == group_name && s.active_run)
+                .filter(|s| {
+                    s.config.group == group_name
+                        && s.config.kind == ProcessKind::Service
+                        && s.active_run
+                })
                 .map(|s| s.config.id.clone())
                 .collect()
         };
@@ -2093,12 +2417,13 @@ impl ProcessManager {
             guard
                 .services
                 .iter()
+                .filter(|s| s.config.kind == ProcessKind::Service)
                 .map(|s| (s.config.id.clone(), s.config.startup_delay_ms))
                 .collect()
         };
 
         for (id, delay) in items {
-            let _ = self.start_service(&id);
+            let _ = self.start_service(&id, None);
             if let Some(ms) = delay.filter(|&d| d > 0) {
                 thread::sleep(Duration::from_millis(ms));
             }
@@ -2106,12 +2431,23 @@ impl ProcessManager {
     }
 
     pub fn stop_all(&self, force: bool) {
+        self.stop_all_scoped(force, false);
+    }
+
+    pub fn stop_all_including_tasks(&self, force: bool) {
+        self.stop_all_scoped(force, true);
+    }
+
+    fn stop_all_scoped(&self, force: bool, include_tasks: bool) {
         let ids: Vec<String> = {
             let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .services
                 .iter()
-                .filter(|s| s.active_run)
+                .filter(|s| {
+                    s.active_run
+                        && (include_tasks || s.config.kind == ProcessKind::Service)
+                })
                 .map(|s| s.config.id.clone())
                 .collect()
         };
@@ -2391,4 +2727,224 @@ fn resolve_initial_storage_state(
     };
     save_settings(settings_path, &state);
     state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "processsangam-test-{}-{}-{}",
+            label,
+            std::process::id(),
+            rand::random::<u32>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("settings.json"),
+            r#"{"mode":"global","workspaceRoot":null,"recentWorkspaces":[]}"#,
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn legacy_configs_default_to_service_kind_and_auto_shell() {
+        let raw = r#"[
+            {"id":"svc","name":"Legacy","group":"Default","type":"java","command":"echo hi","cwd":"C:/tmp"},
+            {"id":"task","name":"Task","group":"Ops","type":"shell","command":"","cwd":"C:/tmp","kind":"task","shell":"powershell","scriptPath":"C:/tmp/reset.ps1","stdinTemplate":"hello","confirmBeforeRun":true,"dangerous":true,"clearLogsOnRun":true}
+        ]"#;
+        let list = parse_config_array(raw).unwrap();
+        assert_eq!(list[0].kind, ProcessKind::Service);
+        assert_eq!(list[0].shell, ShellKind::Auto);
+        assert!(list[0].script_path.is_none());
+        assert_eq!(list[1].kind, ProcessKind::Task);
+        assert_eq!(list[1].shell, ShellKind::Powershell);
+        assert_eq!(list[1].script_path.as_deref(), Some("C:/tmp/reset.ps1"));
+        assert_eq!(list[1].stdin_template.as_deref(), Some("hello"));
+        assert_eq!(list[1].confirm_before_run, Some(true));
+        assert_eq!(list[1].dangerous, Some(true));
+        assert_eq!(list[1].clear_logs_on_run, Some(true));
+    }
+
+    #[test]
+    fn task_applies_clear_logs_and_pipes_stdin_until_eof() {
+        let dir = temp_test_dir("stdin");
+        let cwd = dir.to_string_lossy().into_owned();
+        let command = if cfg!(windows) { "more" } else { "cat" };
+        let payload = serde_json::json!([
+            {
+                "id": "task1",
+                "name": "Pipe stdin",
+                "group": "Test",
+                "type": "shell",
+                "command": command,
+                "cwd": cwd,
+                "kind": "task",
+                "shell": "auto",
+                "clearLogsOnRun": true
+            }
+        ]);
+        fs::write(
+            dir.join("services.json"),
+            serde_json::to_string_pretty(&payload).unwrap(),
+        )
+        .unwrap();
+
+        let manager = ProcessManager::new(dir.clone(), None);
+        let started = manager.start_service(
+            "task1",
+            Some(RunOverrides {
+                command: None,
+                stdin_input: Some("hello-from-stdin".to_owned()),
+                env: None,
+            }),
+        );
+        assert!(started.is_some());
+
+        let mut finished = None;
+        for _ in 0..120 {
+            thread::sleep(Duration::from_millis(50));
+            if let Some(snap) = manager
+                .get_snapshots()
+                .into_iter()
+                .find(|s| s.config.id == "task1")
+            {
+                if matches!(
+                    snap.runtime.status,
+                    ServiceStatus::Stopped | ServiceStatus::Crashed
+                ) {
+                    finished = Some(snap);
+                    break;
+                }
+            }
+        }
+        let snap = finished.expect("task did not finish in time");
+        assert_eq!(snap.runtime.exit_code, Some(0));
+        let logs = manager.get_logs("task1");
+        let joined = logs
+            .iter()
+            .map(|l| l.raw.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            joined.contains("hello-from-stdin"),
+            "expected piped stdin in logs, got:\n{}",
+            joined
+        );
+        manager.dispose();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_all_skips_task_commands() {
+        let dir = temp_test_dir("skip-all");
+        let cwd = dir.to_string_lossy().into_owned();
+        let marker = if cfg!(windows) {
+            "marker-ran.txt"
+        } else {
+            "marker-ran.txt"
+        };
+        let command = format!("echo ran > {}", marker);
+        let payload = serde_json::json!([
+            {
+                "id": "task2",
+                "name": "Should Not Run",
+                "group": "Test",
+                "type": "shell",
+                "command": command,
+                "cwd": cwd,
+                "kind": "task",
+                "shell": "auto"
+            }
+        ]);
+        fs::write(
+            dir.join("services.json"),
+            serde_json::to_string_pretty(&payload).unwrap(),
+        )
+        .unwrap();
+
+        let manager = ProcessManager::new(dir.clone(), None);
+        manager.start_all();
+        thread::sleep(Duration::from_millis(250));
+        assert!(
+            !dir.join(marker).exists(),
+            "start_all must not execute task commands"
+        );
+        let snap = manager
+            .get_snapshots()
+            .into_iter()
+            .find(|s| s.config.id == "task2")
+            .unwrap();
+        assert_eq!(snap.runtime.status, ServiceStatus::Stopped);
+        assert!(snap.runtime.started_at.is_none());
+        manager.dispose();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_roundtrips_in_workspace_with_relative_script_path() {
+        let app_dir = temp_test_dir("ws-app");
+        let ws_dir = temp_test_dir("ws-root");
+        let script_abs = ws_dir.join("scripts").join("reset.sh");
+        let script_abs_str = script_abs.to_string_lossy().into_owned();
+
+        let manager = ProcessManager::new(app_dir.clone(), Some(ws_dir.clone()));
+        assert_eq!(manager.get_storage_state().mode, StorageMode::Workspace);
+
+        let snap = manager.upsert_service(UpsertServiceInput {
+            id: None,
+            name: "Reset DB".to_owned(),
+            group: Some("Ops".to_owned()),
+            service_type: Some(ServiceType::Shell),
+            command: "--force".to_owned(),
+            cwd: String::new(),
+            env: None,
+            ports: None,
+            ready_pattern: None,
+            startup_delay_ms: None,
+            auto_scroll_default: None,
+            order: None,
+            kind: Some(ProcessKind::Task),
+            description: Some("Reset local database".to_owned()),
+            shell: Some(ShellKind::Bash),
+            script_path: Some(script_abs_str.clone()),
+            stdin_template: Some("yes".to_owned()),
+            confirm_before_run: Some(true),
+            dangerous: Some(true),
+            clear_logs_on_run: Some(true),
+        });
+        assert_eq!(snap.config.kind, ProcessKind::Task);
+        assert_eq!(snap.config.script_path.as_deref(), Some(script_abs_str.as_str()));
+        assert!(same_path(
+            &snap.config.cwd,
+            &ws_dir.to_string_lossy()
+        ));
+
+        let raw = fs::read_to_string(ws_dir.join(WORKSPACE_CONFIG_FILENAME)).unwrap();
+        assert!(raw.contains("scripts/reset.sh"), "expected relative script path in {}", raw);
+        assert!(!raw.contains(&script_abs_str.replace('\\', "\\\\")), "script path should be relativized");
+        manager.dispose();
+
+        let manager2 = ProcessManager::new(app_dir.clone(), Some(ws_dir.clone()));
+        let reloaded = manager2
+            .get_snapshots()
+            .into_iter()
+            .find(|s| s.config.id == snap.config.id)
+            .expect("task should reload");
+        assert_eq!(reloaded.config.kind, ProcessKind::Task);
+        assert_eq!(
+            reloaded.config.script_path.as_deref(),
+            Some(script_abs_str.as_str())
+        );
+        assert_eq!(reloaded.config.stdin_template.as_deref(), Some("yes"));
+        assert_eq!(reloaded.config.confirm_before_run, Some(true));
+        assert_eq!(reloaded.config.dangerous, Some(true));
+        assert_eq!(reloaded.config.clear_logs_on_run, Some(true));
+        assert_eq!(reloaded.config.description.as_deref(), Some("Reset local database"));
+        manager2.dispose();
+        let _ = fs::remove_dir_all(&app_dir);
+        let _ = fs::remove_dir_all(&ws_dir);
+    }
 }

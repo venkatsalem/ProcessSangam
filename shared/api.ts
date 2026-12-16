@@ -5,6 +5,7 @@ import type {
   LogBatchEvent,
   LogClearedEvent,
   LogLine,
+  RunOverrides,
   ServiceConfig,
   ServiceRuntimeState,
   ServiceSnapshot,
@@ -33,7 +34,14 @@ export interface MultiServiceConsoleApi {
     targetId: string,
     position: 'before' | 'after'
   ) => Promise<ServiceSnapshot[]>;
-  startService: (serviceId: string) => Promise<ServiceRuntimeState | null>;
+  startService: (
+    serviceId: string,
+    overrides?: RunOverrides
+  ) => Promise<ServiceRuntimeState | null>;
+  runInTerminal: (
+    serviceId: string,
+    overrides?: RunOverrides
+  ) => Promise<{ ok: boolean; error?: string }>;
   stopService: (serviceId: string, force?: boolean) => Promise<void>;
   restartService: (serviceId: string) => Promise<void>;
   clearLogs: (serviceId: string) => Promise<void>;
@@ -50,6 +58,7 @@ export interface MultiServiceConsoleApi {
     folderPath: string
   ) => Promise<{ ok: boolean; error?: string }>;
   pickFolder: () => Promise<string | null>;
+  pickScriptFile: () => Promise<string | null>;
   scanFolder: (folderPath: string) => Promise<DiscoveredServiceCandidate[]>;
   importMany: (
     configs: ServiceConfig[],

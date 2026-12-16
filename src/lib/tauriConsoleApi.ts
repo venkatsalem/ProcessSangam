@@ -10,6 +10,7 @@ import type {
   LogBatchEvent,
   LogClearedEvent,
   LogLine,
+  RunOverrides,
   ServiceConfig,
   ServiceRuntimeState,
   ServiceSnapshot,
@@ -167,8 +168,18 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
       });
     },
 
-    startService(serviceId: string) {
-      return invoke<ServiceRuntimeState | null>('start_service', { serviceId });
+    startService(serviceId: string, overrides?: RunOverrides) {
+      return invoke<ServiceRuntimeState | null>('start_service', {
+        serviceId,
+        overrides,
+      });
+    },
+
+    runInTerminal(serviceId: string, overrides?: RunOverrides) {
+      return invoke<{ ok: boolean; error?: string }>('run_in_terminal', {
+        serviceId,
+        overrides,
+      });
     },
 
     stopService(serviceId: string, force?: boolean) {
@@ -225,6 +236,22 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
       const chosen = await open({
         directory: true,
         title: 'Select Folder',
+      });
+      return typeof chosen === 'string' ? chosen : null;
+    },
+
+    async pickScriptFile() {
+      const chosen = await open({
+        directory: false,
+        multiple: false,
+        title: 'Select Script File',
+        filters: [
+          {
+            name: 'Scripts',
+            extensions: ['ps1', 'sh', 'zsh', 'bat', 'cmd', 'py', 'js', 'mjs', 'cjs'],
+          },
+          { name: 'All Files', extensions: ['*'] },
+        ],
       });
       return typeof chosen === 'string' ? chosen : null;
     },

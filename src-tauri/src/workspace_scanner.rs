@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::types::{DiscoveredServiceCandidate, ServiceType};
+use crate::types::{DiscoveredServiceCandidate, ProcessKind, ServiceType};
 
 const MAX_DEPTH: usize = 3;
 
@@ -121,6 +121,7 @@ fn walk(
 
     let mut file_names = HashSet::new();
     let mut subdirs = Vec::new();
+    let mut script_files: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in entries_iter.flatten() {
         let p = entry.path();
         if let Some(name) = entry.file_name().to_str() {
@@ -130,6 +131,13 @@ fn walk(
                 }
             } else if p.is_file() {
                 file_names.insert(name.to_owned());
+                let lower = name.to_lowercase();
+                if [".ps1", ".sh", ".zsh", ".bat", ".cmd"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+                {
+                    script_files.push((name.to_owned(), p));
+                }
             }
         }
     }
@@ -194,6 +202,8 @@ fn walk(
                             cwd: dir_str.clone(),
                             ports: infer_ports_from_text(script_text),
                             source_file: pkg_path_str.clone(),
+                            kind: ProcessKind::Service,
+                            script_path: None,
                         });
                     }
                 }
@@ -222,6 +232,8 @@ fn walk(
                 cwd: dir_str.clone(),
                 ports: infer_java_ports(dir),
                 source_file: pom_str,
+                kind: ProcessKind::Service,
+                script_path: None,
             });
         }
     }
@@ -251,6 +263,8 @@ fn walk(
             cwd: dir_str.clone(),
             ports: infer_java_ports(dir),
             source_file: gradle_str,
+            kind: ProcessKind::Service,
+            script_path: None,
         });
     }
 
@@ -279,9 +293,34 @@ fn walk(
                 cwd: dir_str.clone(),
                 ports: None,
                 source_file: compose_str,
+                kind: ProcessKind::Service,
+                script_path: None,
             });
             break;
         }
+    }
+
+    // 4b. Local scripts (.ps1, .sh, .zsh, .bat, .cmd) as one-off commands
+    script_files.sort_by(|a, b| a.0.cmp(&b.0));
+    for (name, full_path) in &script_files {
+        let full_str = full_path.to_string_lossy().into_owned();
+        let stem = full_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(name.as_str());
+        candidates.push(DiscoveredServiceCandidate {
+            temp_id: format!("script::{}", full_str),
+            name: stem.to_owned(),
+            group: group_name.to_owned(),
+            service_type: ServiceType::Shell,
+            command: String::new(),
+            cwd: dir_str.clone(),
+            ports: None,
+            source_file: full_str.clone(),
+            kind: ProcessKind::Task,
+            script_path: Some(full_str),
+        });
     }
 
     // 5. Python Django
@@ -301,6 +340,8 @@ fn walk(
             cwd: dir_str,
             ports: Some(vec![8000]),
             source_file: py_str,
+            kind: ProcessKind::Service,
+            script_path: None,
         });
     }
 

@@ -19,6 +19,45 @@ impl Default for ServiceType {
     }
 }
 
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProcessKind {
+    Service,
+    Task,
+}
+
+impl Default for ProcessKind {
+    fn default() -> Self {
+        Self::Service
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellKind {
+    Auto,
+    Powershell,
+    Cmd,
+    Bash,
+    Zsh,
+    Sh,
+}
+
+impl Default for ShellKind {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+fn is_default_kind(kind: &ProcessKind) -> bool {
+    *kind == ProcessKind::Service
+}
+
+fn is_default_shell(shell: &ShellKind) -> bool {
+    *shell == ShellKind::Auto
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceStatus {
@@ -102,6 +141,22 @@ pub struct ServiceConfig {
     pub auto_scroll_default: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
+    #[serde(default, skip_serializing_if = "is_default_kind")]
+    pub kind: ProcessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default_shell")]
+    pub shell: ShellKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirm_before_run: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dangerous: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_logs_on_run: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -114,7 +169,9 @@ pub struct UpsertServiceInput {
     pub group: Option<String>,
     #[serde(rename = "type", default)]
     pub service_type: Option<ServiceType>,
+    #[serde(default)]
     pub command: String,
+    #[serde(default)]
     pub cwd: String,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
@@ -128,6 +185,33 @@ pub struct UpsertServiceInput {
     pub auto_scroll_default: Option<bool>,
     #[serde(default)]
     pub order: Option<u32>,
+    #[serde(default)]
+    pub kind: Option<ProcessKind>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub shell: Option<ShellKind>,
+    #[serde(default)]
+    pub script_path: Option<String>,
+    #[serde(default)]
+    pub stdin_template: Option<String>,
+    #[serde(default)]
+    pub confirm_before_run: Option<bool>,
+    #[serde(default)]
+    pub dangerous: Option<bool>,
+    #[serde(default)]
+    pub clear_logs_on_run: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunOverrides {
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub stdin_input: Option<String>,
+    #[serde(default)]
+    pub env: Option<HashMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -166,6 +250,10 @@ pub struct DiscoveredServiceCandidate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ports: Option<Vec<u16>>,
     pub source_file: String,
+    #[serde(default)]
+    pub kind: ProcessKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

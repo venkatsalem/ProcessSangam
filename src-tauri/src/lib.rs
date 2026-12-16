@@ -18,8 +18,9 @@ use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use crate::process_manager::ProcessManager;
 use crate::shell_ops::write_file_atomic;
 use crate::types::{
-    AppBootstrapData, ConfigStorageState, DiscoveredServiceCandidate, KillPortResult, LogLine,
-    ServiceConfig, ServiceRuntimeState, ServiceSnapshot, UpsertServiceInput, WorkspaceSwitchResult,
+    ActionResult, AppBootstrapData, ConfigStorageState, DiscoveredServiceCandidate, KillPortResult,
+    LogLine, RunOverrides, ServiceConfig, ServiceRuntimeState, ServiceSnapshot, UpsertServiceInput,
+    WorkspaceSwitchResult,
 };
 use crate::workspace_scanner::scan_folder_for_services;
 
@@ -172,8 +173,18 @@ fn reorder_service(
 fn start_service(
     state: State<'_, AppRuntimeState>,
     service_id: String,
+    overrides: Option<RunOverrides>,
 ) -> Option<ServiceRuntimeState> {
-    state.manager.start_service(&service_id)
+    state.manager.start_service(&service_id, overrides)
+}
+
+#[tauri::command]
+fn run_in_terminal(
+    state: State<'_, AppRuntimeState>,
+    service_id: String,
+    overrides: Option<RunOverrides>,
+) -> ActionResult {
+    state.manager.run_in_terminal(&service_id, overrides)
 }
 
 #[tauri::command]
@@ -388,7 +399,7 @@ fn confirm_stop_and_quit(app: AppHandle) {
             }
 
             is_quitting.store(true, Ordering::SeqCst);
-            mgr.stop_all(true);
+            mgr.stop_all_including_tasks(true);
         } else {
             is_quitting.store(true, Ordering::SeqCst);
         }
@@ -467,6 +478,7 @@ pub fn run() {
             delete_service,
             reorder_service,
             start_service,
+            run_in_terminal,
             stop_service,
             restart_service,
             clear_logs,

@@ -21,19 +21,24 @@ import {
   Square,
   Terminal,
   Upload,
-  X
+  X,
+  Zap
 } from 'lucide-react';
 import {
   ConfigStorageState,
   LogLine,
+  RunOverrides,
   ServiceConfig,
   ServiceSnapshot,
   WorkspaceSwitchResult
 } from '../shared/types';
 import { BatchStartModal } from './components/BatchStartModal';
+import { CommandFormModal } from './components/CommandFormModal';
+import { CommandPaletteModal } from './components/CommandPaletteModal';
 import { ConfirmActionModal } from './components/ConfirmActionModal';
 import { ConsolePane } from './components/ConsolePane';
-import { ProcessSidebar } from './components/ProcessSidebar';
+import { ProcessSidebar, SidebarTab } from './components/ProcessSidebar';
+import { RunCommandModal } from './components/RunCommandModal';
 import { ScanWorkspaceModal } from './components/ScanWorkspaceModal';
 import { ServiceFormModal } from './components/ServiceFormModal';
 import { SettingsModal, ThemePreference } from './components/SettingsModal';
@@ -45,6 +50,12 @@ import {
   saveAndApplyFontPreferences
 } from './utils/fontPreferences';
 import { fileManagerName, pathsEqual } from './utils/platform';
+import {
+  extractConfigParams,
+  isTaskConfig,
+  saveLastRun,
+  saveParamHistory
+} from './utils/commandTemplate';
 
 const MAX_RENDERER_LINES = 25_000;
 
@@ -107,6 +118,15 @@ export const App: React.FC = () => {
     open: boolean;
     editing: ServiceConfig | null;
   }>({ open: false, editing: null });
+  const [sidebarTab, setSidebarTab] = useState<SidebarTab>('services');
+  const [commandFormModalState, setCommandFormModalState] = useState<{
+    open: boolean;
+    editing: ServiceConfig | null;
+  }>({ open: false, editing: null });
+  const [runModalCommand, setRunModalCommand] = useState<ServiceConfig | null>(
+    null
+  );
+  const [paletteOpen, setPaletteOpen] = useState(false);
   const [scanModalOpen, setScanModalOpen] = useState(false);
   const [batchStartModalOpen, setBatchStartModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
@@ -124,6 +144,7 @@ export const App: React.FC = () => {
   const toastTimerRef = useRef<number | null>(null);
   const fetchedLogIdsRef = useRef<Set<string>>(new Set());
   const storageMenuRef = useRef<HTMLDivElement | null>(null);
+  const prevTaskStatusRef = useRef<Map<string, string>>(new Map());
 
   const showToast = useCallback(
     (message: string, kind: ToastState['kind'] = 'success') => {
@@ -391,13 +412,30 @@ export const App: React.FC = () => {
     ? logsByService[activeServiceId] ?? []
     : [];
 
+  const serviceItems = useMemo(
+    () => services.filter((s) => !isTaskConfig(s.config)),
+    [services]
+  );
+  const commandItems = useMemo(
+    () => services.filter((s) => isTaskConfig(s.config)),
+    [services]
+  );
+
   const existingGroups = useMemo(() => {
     const set = new Set<string>(['Default']);
-    for (const s of services) {
+    for (const s of serviceItems) {
       if (s.config.group) set.add(s.config.group);
     }
     return Array.from(set);
-  }, [services]);
+  }, [serviceItems]);
+
+  const existingCommandGroups = useMemo(() => {
+    const set = new Set<string>(['Default']);
+    for (const s of commandItems) {
+      if (s.config.group) set.add(s.config.group);
+    }
+    return Array.from(set);
+  }, [commandItems]);
 
   const runningServices = useMemo(
     () =>
@@ -408,6 +446,35 @@ export const App: React.FC = () => {
     [services]
   );
   const runningCount = runningServices.length;
+  const runningServiceCount = useMemo(
+    () => runningServices.filter((s) => !isTaskConfig(s.config)).length,
+    [runningServices]
+  );
+
+  // Persist last-run summaries for one-off commands in localStorage.
+  useEffect(() => {
+    const prev = prevTaskStatusRef.current;
+    for (const snap of services) {
+      if (!isTaskConfig(snap.config)) continue;
+      const status = snap.runtime.status;
+      const prevStatus = prev.get(snap.config.id);
+      if (
+        (prevStatus === 'running' || prevStatus === 'starting') &&
+        (status === 'stopped' || status === 'crashed') &&
+        snap.runtime.startedAt !== null &&
+        snap.runtime.stoppedAt !== null
+      ) {
+        const exitCode = snap.runtime.exitCode ?? null;
+        saveLastRun(snap.config.id, {
+          at: snap.runtime.stoppedAt,
+          exitCode,
+          durationMs: Math.max(0, snap.runtime.stoppedAt - snap.runtime.startedAt),
+          status: exitCode === 0 ? 'succeeded' : 'failed'
+        });
+      }
+      prev.set(snap.config.id, status);
+    }
+  }, [services]);
 
   const applySwitchResult = useCallback(
     (res: WorkspaceSwitchResult | null) => {
@@ -418,6 +485,8 @@ export const App: React.FC = () => {
       setServices(res.services);
       setSelectedServiceId(res.services[0]?.config.id ?? null);
       setStorageMenuOpen(false);
+      setRunModalCommand(null);
+      setPaletteOpen(false);
       if (res.storage.mode === 'global') {
         showToast('Switched to Global profile');
       } else if (res.createdNewFile) {
@@ -491,7 +560,7 @@ export const App: React.FC = () => {
 
   const handleStartSelectedServices = async (serviceIds: string[]) => {
     const toStart = serviceIds.filter((id) => {
-      const snap = services.find((s) => s.config.id === id);
+      const snap = serviceItems.find((s) => s.config.id === id);
       return (
         snap &&
         snap.runtime.status !== 'running' &&
@@ -508,6 +577,157 @@ export const App: React.FC = () => {
     );
     showToast(`Started ${toStart.length} selected service(s)`);
   };
+
+  const executeRunCommand = useCallback(
+    async (
+      cfg: ServiceConfig,
+      overrides?: RunOverrides,
+      values?: Record<string, string>
+    ) => {
+      setSidebarTab('commands');
+      void handleSelectService(cfg.id);
+      if (values) saveParamHistory(cfg.id, values);
+      try {
+        const rt = await window.serviceConsole.startService(
+          cfg.id,
+          overrides
+        );
+        if (!rt) {
+          showToast(`Command "${cfg.name}" was not found`, 'error');
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to run command',
+          'error'
+        );
+      }
+    },
+    [handleSelectService, showToast]
+  );
+
+  const runCommandInTerminal = useCallback(
+    async (cfg: ServiceConfig, overrides?: RunOverrides) => {
+      setSidebarTab('commands');
+      void handleSelectService(cfg.id);
+      try {
+        const res = await window.serviceConsole.runInTerminal(
+          cfg.id,
+          overrides
+        );
+        if (!res.ok) {
+          showToast(res.error || 'Failed to open external terminal', 'error');
+        } else {
+          showToast('Opened command in external terminal');
+        }
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to open external terminal',
+          'error'
+        );
+      }
+    },
+    [handleSelectService, showToast]
+  );
+
+  const requestRunCommand = useCallback(
+    (snap: ServiceSnapshot, withEdits = false) => {
+      const cfg = snap.config;
+      const params = extractConfigParams(cfg);
+      const needsPrompt =
+        withEdits ||
+        params.length > 0 ||
+        Boolean(cfg.stdinTemplate && cfg.stdinTemplate.trim()) ||
+        Boolean(cfg.confirmBeforeRun) ||
+        Boolean(cfg.dangerous);
+      if (needsPrompt) {
+        setSidebarTab('commands');
+        void handleSelectService(cfg.id);
+        setRunModalCommand(cfg);
+      } else {
+        void executeRunCommand(cfg);
+      }
+    },
+    [executeRunCommand, handleSelectService]
+  );
+
+  const handleRunCommandNow = useCallback(
+    (snap: ServiceSnapshot) => requestRunCommand(snap, false),
+    [requestRunCommand]
+  );
+
+  const handleRunCommandWithEdits = useCallback(
+    (snap: ServiceSnapshot) => requestRunCommand(snap, true),
+    [requestRunCommand]
+  );
+
+  const handleRunInTerminal = useCallback(
+    (snap: ServiceSnapshot) => {
+      const cfg = snap.config;
+      const params = extractConfigParams(cfg);
+      const needsPrompt =
+        params.length > 0 ||
+        Boolean(cfg.stdinTemplate && cfg.stdinTemplate.trim()) ||
+        Boolean(cfg.confirmBeforeRun) ||
+        Boolean(cfg.dangerous);
+      if (needsPrompt) {
+        setSidebarTab('commands');
+        void handleSelectService(cfg.id);
+        setRunModalCommand(cfg);
+      } else {
+        void runCommandInTerminal(cfg);
+      }
+    },
+    [handleSelectService, runCommandInTerminal]
+  );
+
+  const handleConsoleStart = useCallback(
+    (id: string) => {
+      const snap = services.find((s) => s.config.id === id);
+      if (snap && isTaskConfig(snap.config)) {
+        requestRunCommand(snap, false);
+      } else {
+        void window.serviceConsole.startService(id);
+      }
+    },
+    [requestRunCommand, services]
+  );
+
+  const handleDuplicateCommand = useCallback(
+    async (cfg: ServiceConfig) => {
+      try {
+        const snap = await window.serviceConsole.upsertService({
+          ...cfg,
+          id: undefined,
+          name: `${cfg.name} (copy)`,
+          order: undefined
+        });
+        setSidebarTab('commands');
+        setSelectedServiceId(snap.config.id);
+        showToast(`Duplicated ${cfg.name}`);
+      } catch (err) {
+        showToast(
+          err instanceof Error ? err.message : 'Failed to duplicate command',
+          'error'
+        );
+      }
+    },
+    [showToast]
+  );
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        e.key.toLowerCase() === 'k'
+      ) {
+        e.preventDefault();
+        setPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, { capture: true });
+    return () => window.removeEventListener('keydown', onKeyDown, { capture: true });
+  }, []);
 
   const workspaceFolderLabel = storage?.workspaceRoot
     ? storage.workspaceRoot.split(/[/\\]/).filter(Boolean).pop() ||
@@ -550,7 +770,7 @@ export const App: React.FC = () => {
             isPopout
             consoleFont={fontPreferences.consoleFont}
             consoleFontSize={fontPreferences.consoleFontSize}
-            onStart={(id) => void window.serviceConsole.startService(id)}
+            onStart={handleConsoleStart}
             onStop={(id, force) =>
               void window.serviceConsole.stopService(id, force)
             }
@@ -559,6 +779,17 @@ export const App: React.FC = () => {
             onKillPort={(port) => void handleKillPort(port)}
             onCopyText={(text, label) => void handleCopyText(text, label)}
             onSaveLog={(name, content) => void handleSaveLog(name, content)}
+            onRunWithEdits={(id) => {
+              const snap = services.find((s) => s.config.id === id);
+              if (snap) requestRunCommand(snap, true);
+            }}
+            onRunInTerminal={(id) => {
+              const snap = services.find((s) => s.config.id === id);
+              if (snap) handleRunInTerminal(snap);
+            }}
+            onEditCommand={(cfg) =>
+              setCommandFormModalState({ open: true, editing: cfg })
+            }
           />
         </div>
 
@@ -804,9 +1035,9 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-start-subtle"
-            disabled={services.length === 0}
+            disabled={serviceItems.length === 0}
             onClick={() => void window.serviceConsole.startAll()}
-            title="Start all configured processes"
+            title="Start all configured services (commands are never batch-started)"
           >
             <Play size={13} />
             Start All
@@ -815,7 +1046,7 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-secondary"
-            disabled={services.length === 0}
+            disabled={serviceItems.length === 0}
             onClick={() => setBatchStartModalOpen(true)}
             title="Choose which services to start (remembers excluded services)"
           >
@@ -826,18 +1057,32 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="btn btn-stop-subtle"
-            disabled={runningCount === 0}
+            disabled={runningServiceCount === 0}
             onClick={() => void window.serviceConsole.stopAll(false)}
-            title="Stop all running processes"
+            title="Stop all running services"
           >
             <Square size={12} />
             Stop All
+          </button>
+
+          <div className="toolbar-divider" />
+
+          <button
+            type="button"
+            className="btn btn-secondary"
+            disabled={commandItems.length === 0}
+            onClick={() => setPaletteOpen(true)}
+            title="Search and run a saved command (Ctrl/Cmd+K)"
+          >
+            <Zap size={13} />
+            Quick Run
           </button>
         </div>
 
         <div className="top-bar-right">
           <span className="summary-pill">
-            {runningCount} Running · {services.length} Configured
+            {runningCount} Running · {serviceItems.length} Services ·{' '}
+            {commandItems.length} Commands
           </span>
         </div>
       </header>
@@ -851,10 +1096,15 @@ export const App: React.FC = () => {
             >
               <ProcessSidebar
                 services={services}
+                sidebarTab={sidebarTab}
+                onChangeTab={setSidebarTab}
                 selectedServiceId={selectedServiceId}
                 onOpenSettings={() => setSettingsModalOpen(true)}
                 onAddService={() =>
                   setFormModalState({ open: true, editing: null })
+                }
+                onAddCommand={() =>
+                  setCommandFormModalState({ open: true, editing: null })
                 }
                 onScanWorkspace={() => setScanModalOpen(true)}
                 onSelectService={(id) => void handleSelectService(id)}
@@ -870,6 +1120,13 @@ export const App: React.FC = () => {
                 onEditService={(cfg) =>
                   setFormModalState({ open: true, editing: cfg })
                 }
+                onEditCommand={(cfg) =>
+                  setCommandFormModalState({ open: true, editing: cfg })
+                }
+                onRunCommand={handleRunCommandNow}
+                onRunCommandWithEdits={handleRunCommandWithEdits}
+                onRunInTerminal={handleRunInTerminal}
+                onDuplicateCommand={(cfg) => void handleDuplicateCommand(cfg)}
                 onPopoutService={(id, name) =>
                   void window.serviceConsole.openPopout(id, name)
                 }
@@ -914,7 +1171,7 @@ export const App: React.FC = () => {
           logs={activeLogs}
           consoleFont={fontPreferences.consoleFont}
           consoleFontSize={fontPreferences.consoleFontSize}
-          onStart={(id) => void window.serviceConsole.startService(id)}
+          onStart={handleConsoleStart}
           onStop={(id, force) =>
             void window.serviceConsole.stopService(id, force)
           }
@@ -926,6 +1183,17 @@ export const App: React.FC = () => {
           onKillPort={(port) => void handleKillPort(port)}
           onCopyText={(text, label) => void handleCopyText(text, label)}
           onSaveLog={(name, content) => void handleSaveLog(name, content)}
+          onRunWithEdits={(id) => {
+            const snap = services.find((s) => s.config.id === id);
+            if (snap) requestRunCommand(snap, true);
+          }}
+          onRunInTerminal={(id) => {
+            const snap = services.find((s) => s.config.id === id);
+            if (snap) handleRunInTerminal(snap);
+          }}
+          onEditCommand={(cfg) =>
+            setCommandFormModalState({ open: true, editing: cfg })
+          }
         />
       </div>
 
@@ -964,14 +1232,67 @@ export const App: React.FC = () => {
             if (!selectedServiceId && updated.length > 0) {
               setSelectedServiceId(updated[0].config.id);
             }
-            showToast(`Imported ${configs.length} service(s)`);
+            showToast(`Imported ${configs.length} item(s)`);
           }}
+        />
+      )}
+
+      {commandFormModalState.open && (
+        <CommandFormModal
+          initial={commandFormModalState.editing}
+          defaultCwd={storage?.workspaceRoot ?? ''}
+          existingGroups={existingCommandGroups}
+          platform={window.serviceConsole.platform}
+          onClose={() =>
+            setCommandFormModalState({ open: false, editing: null })
+          }
+          onDelete={async (id) => {
+            const removed = await handleDeleteService(id);
+            if (removed) {
+              setCommandFormModalState({ open: false, editing: null });
+            }
+          }}
+          onSave={async (data) => {
+            const snap = await window.serviceConsole.upsertService(data);
+            setSidebarTab('commands');
+            setSelectedServiceId(snap.config.id);
+            showToast(
+              commandFormModalState.editing
+                ? `Updated ${snap.config.name}`
+                : `Added ${snap.config.name}`
+            );
+          }}
+        />
+      )}
+
+      {runModalCommand && (
+        <RunCommandModal
+          key={runModalCommand.id}
+          config={runModalCommand}
+          onClose={() => setRunModalCommand(null)}
+          onRun={async (overrides, values) => {
+            if (!runModalCommand) return;
+            await executeRunCommand(runModalCommand, overrides, values);
+          }}
+          onRunInTerminal={async (overrides, values) => {
+            if (!runModalCommand) return;
+            saveParamHistory(runModalCommand.id, values);
+            await runCommandInTerminal(runModalCommand, overrides);
+          }}
+        />
+      )}
+
+      {paletteOpen && (
+        <CommandPaletteModal
+          commands={commandItems}
+          onClose={() => setPaletteOpen(false)}
+          onPick={(snap, { edits }) => requestRunCommand(snap, edits)}
         />
       )}
 
       {batchStartModalOpen && (
         <BatchStartModal
-          services={services}
+          services={serviceItems}
           onStartSelected={handleStartSelectedServices}
           onClose={() => setBatchStartModalOpen(false)}
         />

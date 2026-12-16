@@ -71,7 +71,10 @@ export const ScanWorkspaceModal: React.FC<ScanWorkspaceModalProps> = ({
         command: c.command,
         cwd: c.cwd,
         ports: c.ports,
-        order: idx
+        order: idx,
+        kind: c.kind ?? 'service',
+        scriptPath: c.scriptPath,
+        shell: c.scriptPath ? 'auto' : undefined
       }));
       await onImport(configs);
       onClose();
@@ -103,7 +106,8 @@ export const ScanWorkspaceModal: React.FC<ScanWorkspaceModalProps> = ({
         <div className="modal-body">
           <p className="modal-hint">
             Pick a project root folder to auto-discover Maven, Gradle, Node.js,
-            Docker Compose, and Django commands.
+            Docker Compose, Django commands, and local script files
+            (.ps1, .sh, .zsh, .bat, .cmd).
           </p>
 
           <div className="input-with-btn">
@@ -173,14 +177,20 @@ export const ScanWorkspaceModal: React.FC<ScanWorkspaceModalProps> = ({
                     <div className="scan-item-info">
                       <div className="scan-item-top">
                         <strong>{c.name}</strong>
-                        <span className={`type-badge type-${c.type}`}>
-                          {c.type}
-                        </span>
+                        {c.kind === 'task' ? (
+                          <span className="task-shell-badge">command</span>
+                        ) : (
+                          <span className={`type-badge type-${c.type}`}>
+                            {c.type}
+                          </span>
+                        )}
                         {c.ports && c.ports.length > 0 && (
                           <span className="port-pill">:{c.ports[0]}</span>
                         )}
                       </div>
-                      <div className="scan-item-cmd mono-text">{c.command}</div>
+                      <div className="scan-item-cmd mono-text">
+                        {c.scriptPath ?? c.command}
+                      </div>
                       <div className="scan-item-cwd">{c.cwd}</div>
                     </div>
                   </label>
@@ -191,8 +201,8 @@ export const ScanWorkspaceModal: React.FC<ScanWorkspaceModalProps> = ({
 
           {folder && !scanning && candidates.length === 0 && (
             <div className="empty-inline">
-              No recognizable `package.json`, `pom.xml`, `build.gradle`, or
-              `docker-compose.yml` commands found within 3 levels.
+              No recognizable `package.json`, `pom.xml`, `build.gradle`,
+              `docker-compose.yml`, or script files found within 3 levels.
             </div>
           )}
 

@@ -5,6 +5,8 @@ import type {
   LogBatchEvent,
   LogClearedEvent,
   LogLine,
+  PtyChunk,
+  PtyOutputEvent,
   RunOverrides,
   ServiceConfig,
   ServiceRuntimeState,
@@ -21,6 +23,7 @@ export interface MultiServiceConsoleApi {
   saveCopyToWorkspace: () => Promise<WorkspaceSwitchResult | null>;
   removeRecentWorkspace: (folderPath: string) => Promise<ConfigStorageState>;
   getLogs: (serviceId: string) => Promise<LogLine[]>;
+  getPtyHistory: (serviceId: string) => Promise<PtyChunk[]>;
   upsertService: (
     input: Partial<ServiceConfig> & {
       name: string;
@@ -42,11 +45,8 @@ export interface MultiServiceConsoleApi {
     serviceId: string,
     overrides?: RunOverrides
   ) => Promise<{ ok: boolean; error?: string }>;
-  sendStdin: (
-    serviceId: string,
-    input: string,
-    closeAfter?: boolean
-  ) => Promise<void>;
+  ptyWrite: (serviceId: string, data: string) => Promise<void>;
+  ptyResize: (serviceId: string, cols: number, rows: number) => Promise<void>;
   stopService: (serviceId: string, force?: boolean) => Promise<void>;
   restartService: (serviceId: string) => Promise<void>;
   clearLogs: (serviceId: string) => Promise<void>;
@@ -75,6 +75,7 @@ export interface MultiServiceConsoleApi {
   writeClipboard: (text: string) => Promise<void>;
   setThemeSource: (source: 'system' | 'light' | 'dark') => Promise<void>;
   onLogBatch: (callback: (event: LogBatchEvent) => void) => () => void;
+  onPtyOutput: (callback: (event: PtyOutputEvent) => void) => () => void;
   onLogCleared: (callback: (event: LogClearedEvent) => void) => () => void;
   onRuntimeUpdate: (
     callback: (runtime: ServiceRuntimeState) => void

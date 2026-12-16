@@ -212,6 +212,24 @@ pub struct RunOverrides {
     pub stdin_input: Option<String>,
     #[serde(default)]
     pub env: Option<HashMap<String, String>>,
+    #[serde(default)]
+    pub cols: Option<u16>,
+    #[serde(default)]
+    pub rows: Option<u16>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyChunk {
+    pub seq: u64,
+    pub data: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PtyOutputEvent {
+    pub service_id: String,
+    pub chunks: Vec<PtyChunk>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

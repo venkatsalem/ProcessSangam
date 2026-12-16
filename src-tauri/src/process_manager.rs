@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -15,6 +15,7 @@ use std::os::windows::process::CommandExt;
 use std::os::unix::process::CommandExt;
 
 use once_cell_helper::LazyEnv;
+use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -26,9 +27,9 @@ use crate::shell_ops::{
 };
 use crate::types::{
     ActionResult, ConfigStorageState, KillPortResult, LogBatchEvent, LogClearedEvent, LogLevel,
-    LogLine, LogStream, ProcessKind, RunOverrides, ServiceConfig, ServiceRuntimeState,
-    ServiceSnapshot, ServiceStatus, ServiceType, ShellKind, StorageMode, UpsertServiceInput,
-    WorkspaceSwitchResult,
+    LogLine, LogStream, ProcessKind, PtyChunk, PtyOutputEvent, RunOverrides, ServiceConfig,
+    ServiceRuntimeState, ServiceSnapshot, ServiceStatus, ServiceType, ShellKind, StorageMode,
+    UpsertServiceInput, WorkspaceSwitchResult,
 };
 
 mod once_cell_helper {
@@ -52,6 +53,7 @@ mod once_cell_helper {
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const MAX_LOG_LINES: usize = 25_000;
+const MAX_PTY_BYTES: usize = 2 * 1024 * 1024;
 const LOG_TRIM_CHUNK: usize = 1_000;
 const BATCH_FLUSH_MS: u64 = 60;
 const PROCESS_POLL_MS: u64 = 3000;
@@ -133,7 +135,11 @@ struct ManagedService {
     pending_batch: Vec<LogLine>,
     stop_requested: bool,
     ready_regex: Option<Regex>,
-    stdin_writer: Option<std::process::ChildStdin>,
+    pty_master: Option<Box<dyn MasterPty + Send>>,
+    pty_writer: Option<Box<dyn Write + Send>>,
+    pty_killer: Option<Box<dyn ChildKiller + Send + Sync>>,
+    pty_chunks: VecDeque<PtyChunk>,
+    pty_total_bytes: usize,
 }
 
 impl ManagedService {
@@ -154,7 +160,11 @@ impl ManagedService {
             pending_batch: Vec::new(),
             stop_requested: false,
             ready_regex,
-            stdin_writer: None,
+            pty_master: None,
+            pty_writer: None,
+            pty_killer: None,
+            pty_chunks: VecDeque::new(),
+            pty_total_bytes: 0,
         }
     }
 }
@@ -1120,6 +1130,16 @@ impl ProcessManager {
         svc.logs[start..].to_vec()
     }
 
+    pub fn get_pty_history(&self, service_id: &str) -> Vec<PtyChunk> {
+        let Ok(guard) = self.inner.lock() else {
+            return Vec::new();
+        };
+        let Some(svc) = guard.services.iter().find(|s| s.config.id == service_id) else {
+            return Vec::new();
+        };
+        svc.pty_chunks.iter().cloned().collect()
+    }
+
     pub fn get_running_count(&self) -> usize {
         let Ok(guard) = self.inner.lock() else {
             return 0;
@@ -1675,6 +1695,8 @@ impl ProcessManager {
             };
             svc.logs.clear();
             svc.pending_batch.clear();
+            svc.pty_chunks.clear();
+            svc.pty_total_bytes = 0;
             svc.active_error_block_id = None;
             svc.runtime.error_count = 0;
             svc.runtime.warn_count = 0;
@@ -1688,6 +1710,31 @@ impl ProcessManager {
             },
         );
         self.broadcast_runtime(&runtime);
+    }
+
+    fn append_pty_text_locked(svc: &mut ManagedService, text: &str) -> PtyChunk {
+        let chunk = PtyChunk {
+            seq: NEXT_GLOBAL_LINE_SEQ.fetch_add(1, Ordering::SeqCst),
+            data: text.to_owned(),
+        };
+        svc.pty_total_bytes += chunk.data.len();
+        svc.pty_chunks.push_back(chunk.clone());
+        while svc.pty_total_bytes > MAX_PTY_BYTES && svc.pty_chunks.len() > 1 {
+            if let Some(dropped) = svc.pty_chunks.pop_front() {
+                svc.pty_total_bytes = svc.pty_total_bytes.saturating_sub(dropped.data.len());
+            }
+        }
+        chunk
+    }
+
+    fn emit_pty_chunk(&self, service_id: &str, chunk: PtyChunk) {
+        self.emit_event(
+            "process:ptyOutput",
+            PtyOutputEvent {
+                service_id: service_id.to_owned(),
+                chunks: vec![chunk],
+            },
+        );
     }
 
     pub fn start_service(
@@ -1726,9 +1773,20 @@ impl ProcessManager {
                     "[processsangam] Working directory does not exist: {}",
                     svc.config.cwd
                 );
-                Self::append_system_line_locked(svc, &msg, true);
+                let pty_chunk = if svc.config.kind == ProcessKind::Task {
+                    Some(Self::append_pty_text_locked(
+                        svc,
+                        &format!("\x1b[31m{}\x1b[0m\r\n", msg),
+                    ))
+                } else {
+                    Self::append_system_line_locked(svc, &msg, true);
+                    None
+                };
                 let rt = svc.runtime.clone();
                 drop(guard);
+                if let Some(chunk) = pty_chunk {
+                    self.emit_pty_chunk(service_id, chunk);
+                }
                 self.broadcast_runtime(&rt);
                 return Some(rt);
             }
@@ -1740,6 +1798,8 @@ impl ProcessManager {
             if should_clear {
                 svc.logs.clear();
                 svc.pending_batch.clear();
+                svc.pty_chunks.clear();
+                svc.pty_total_bytes = 0;
                 svc.active_error_block_id = None;
                 svc.runtime.error_count = 0;
                 svc.runtime.warn_count = 0;
@@ -1801,7 +1861,7 @@ impl ProcessManager {
             None => effective_command.clone(),
         };
 
-        {
+        let banner_chunk = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(svc) = guard
                 .services
@@ -1813,29 +1873,49 @@ impl ProcessManager {
                 } else {
                     "Starting"
                 };
-                let banner = format!(
-                    "[processsangam] {} \"{}\" in {}\n> {}",
-                    verb, cfg.name, cfg.cwd, display_cmd
-                );
-                Self::append_system_line_locked(svc, &banner, false);
+                if cfg.kind == ProcessKind::Task {
+                    let prefix = if svc.pty_chunks.is_empty() { "" } else { "\r\n" };
+                    let banner = format!(
+                        "{}\x1b[36m[processsangam] {} \"{}\" in {}\r\n> {}\x1b[0m\r\n",
+                        prefix, verb, cfg.name, cfg.cwd, display_cmd
+                    );
+                    Some(Self::append_pty_text_locked(svc, &banner))
+                } else {
+                    let banner = format!(
+                        "[processsangam] {} \"{}\" in {}\n> {}",
+                        verb, cfg.name, cfg.cwd, display_cmd
+                    );
+                    Self::append_system_line_locked(svc, &banner, false);
+                    None
+                }
+            } else {
+                None
             }
+        };
+        if let Some(chunk) = banner_chunk {
+            self.emit_pty_chunk(&cfg.id, chunk);
         }
 
         let spec = match build_launch_spec(&cfg, &effective_command) {
             Ok(spec) => spec,
             Err(err) => {
-                let rt = {
+                let (rt_opt, err_chunk) = {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(svc) = guard
                         .services
                         .iter_mut()
                         .find(|s| s.config.id == cfg.id && s.generation == gen)
                     {
-                        Self::append_system_line_locked(
-                            svc,
-                            &format!("[processsangam] Launch error: {}", err),
-                            true,
-                        );
+                        let msg = format!("[processsangam] Launch error: {}", err);
+                        let chunk = if cfg.kind == ProcessKind::Task {
+                            Some(Self::append_pty_text_locked(
+                                svc,
+                                &format!("\x1b[31m{}\x1b[0m\r\n", msg),
+                            ))
+                        } else {
+                            Self::append_system_line_locked(svc, &msg, true);
+                            None
+                        };
                         svc.runtime.status = ServiceStatus::Crashed;
                         svc.runtime.exit_code = Some(-1);
                         svc.runtime.pid = None;
@@ -1844,19 +1924,28 @@ impl ProcessManager {
                         svc.runtime.stopped_at = Some(now_ms());
                         svc.active_run = false;
                         svc.exit_signal = None;
-                        Some(svc.runtime.clone())
+                        (Some(svc.runtime.clone()), chunk)
                     } else {
-                        None
+                        (None, None)
                     }
                 };
-                if let Some(ref r) = rt {
+                if let Some(chunk) = err_chunk {
+                    self.emit_pty_chunk(&cfg.id, chunk);
+                }
+                if let Some(ref r) = rt_opt {
                     self.broadcast_runtime(r);
                 }
-                return rt;
+                return rt_opt;
             }
         };
 
         let base_env = SHELL_ENV_CACHE.get(load_login_shell_env);
+        let stdin_payload = effective_stdin.filter(|s| !s.is_empty());
+
+        if cfg.kind == ProcessKind::Task && stdin_payload.is_none() {
+            return self.start_task_pty(&cfg, &spec, base_env, &overrides, gen, exit_sig);
+        }
+
         let mut cmd = Command::new(&spec.program);
         cmd.args(&spec.args);
         #[cfg(windows)]
@@ -1869,13 +1958,11 @@ impl ProcessManager {
             });
         }
 
-        let stdin_payload = effective_stdin.filter(|s| !s.is_empty());
-        let wants_stdin_pipe = stdin_payload.is_some() || cfg.kind == ProcessKind::Task;
         cmd.current_dir(&cfg.cwd)
             .env_clear()
             .envs(base_env)
             .env("FORCE_COLOR", "1")
-            .stdin(if wants_stdin_pipe {
+            .stdin(if stdin_payload.is_some() {
                 Stdio::piped()
             } else {
                 Stdio::null()
@@ -1893,18 +1980,23 @@ impl ProcessManager {
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(err) => {
-                let rt = {
+                let (rt_opt, err_chunk) = {
                     let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(svc) = guard
                         .services
                         .iter_mut()
                         .find(|s| s.config.id == cfg.id && s.generation == gen)
                     {
-                        Self::append_system_line_locked(
-                            svc,
-                            &format!("[processsangam] Spawn error: {}", err),
-                            true,
-                        );
+                        let msg = format!("[processsangam] Spawn error: {}", err);
+                        let chunk = if cfg.kind == ProcessKind::Task {
+                            Some(Self::append_pty_text_locked(
+                                svc,
+                                &format!("\x1b[31m{}\x1b[0m\r\n", msg),
+                            ))
+                        } else {
+                            Self::append_system_line_locked(svc, &msg, true);
+                            None
+                        };
                         svc.runtime.status = ServiceStatus::Crashed;
                         svc.runtime.pid = None;
                         svc.runtime.child_pids.clear();
@@ -1912,22 +2004,24 @@ impl ProcessManager {
                         svc.runtime.stopped_at = Some(now_ms());
                         svc.active_run = false;
                         svc.exit_signal = None;
-                        Some(svc.runtime.clone())
+                        (Some(svc.runtime.clone()), chunk)
                     } else {
-                        None
+                        (None, None)
                     }
                 };
-                if let Some(ref r) = rt {
+                if let Some(chunk) = err_chunk {
+                    self.emit_pty_chunk(&cfg.id, chunk);
+                }
+                if let Some(ref r) = rt_opt {
                     self.broadcast_runtime(r);
                 }
-                return rt;
+                return rt_opt;
             }
         };
 
         let pid = child.id();
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
-        let mut interactive_stdin: Option<std::process::ChildStdin> = None;
         if let Some(payload) = stdin_payload {
             if let Some(mut stdin_writer) = child.stdin.take() {
                 thread::spawn(move || {
@@ -1940,10 +2034,6 @@ impl ProcessManager {
                     let _ = stdin_writer.flush();
                 });
             }
-        } else if cfg.kind == ProcessKind::Task {
-            // Keep stdin open for one-off commands so interactive prompts (passwords,
-            // confirmations, Kafka console producer input) can be answered from the UI.
-            interactive_stdin = child.stdin.take();
         }
 
         let rt = {
@@ -1957,16 +2047,24 @@ impl ProcessManager {
             };
             svc.active_run = true;
             svc.runtime.pid = Some(pid);
-            svc.stdin_writer = interactive_stdin;
             svc.runtime.clone()
         };
         self.broadcast_runtime(&rt);
 
-        if let Some(out) = stdout {
-            self.spawn_stream_reader(cfg.id.clone(), gen, out, LogStream::Stdout);
-        }
-        if let Some(err) = stderr {
-            self.spawn_stream_reader(cfg.id.clone(), gen, err, LogStream::Stderr);
+        if cfg.kind == ProcessKind::Task {
+            if let Some(out) = stdout {
+                self.spawn_piped_pty_reader(cfg.id.clone(), gen, out);
+            }
+            if let Some(err) = stderr {
+                self.spawn_piped_pty_reader(cfg.id.clone(), gen, err);
+            }
+        } else {
+            if let Some(out) = stdout {
+                self.spawn_stream_reader(cfg.id.clone(), gen, out, LogStream::Stdout);
+            }
+            if let Some(err) = stderr {
+                self.spawn_stream_reader(cfg.id.clone(), gen, err, LogStream::Stderr);
+            }
         }
         self.spawn_exit_waiter(cfg.id.clone(), gen, child, exit_sig);
         if cfg.kind == ProcessKind::Service {
@@ -1974,6 +2072,225 @@ impl ProcessManager {
         }
 
         Some(rt)
+    }
+
+    fn start_task_pty(
+        self: &Arc<Self>,
+        cfg: &ServiceConfig,
+        spec: &crate::shell_ops::LaunchSpec,
+        base_env: &HashMap<String, String>,
+        overrides: &RunOverrides,
+        gen: u64,
+        exit_sig: ExitSignal,
+    ) -> Option<ServiceRuntimeState> {
+        let pty_system = native_pty_system();
+        let cols = overrides.cols.unwrap_or(120).max(2);
+        let rows = overrides.rows.unwrap_or(32).max(2);
+
+        let fail_launch = |msg: String| -> Option<ServiceRuntimeState> {
+            let (rt_opt, err_chunk) = {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(svc) = guard
+                    .services
+                    .iter_mut()
+                    .find(|s| s.config.id == cfg.id && s.generation == gen)
+                {
+                    let chunk = Self::append_pty_text_locked(
+                        svc,
+                        &format!("\x1b[31m[processsangam] {}\x1b[0m\r\n", msg),
+                    );
+                    svc.runtime.status = ServiceStatus::Crashed;
+                    svc.runtime.exit_code = Some(-1);
+                    svc.runtime.pid = None;
+                    svc.runtime.child_pids.clear();
+                    svc.runtime.detected_ports.clear();
+                    svc.runtime.stopped_at = Some(now_ms());
+                    svc.active_run = false;
+                    svc.exit_signal = None;
+                    svc.pty_master = None;
+                    svc.pty_writer = None;
+                    svc.pty_killer = None;
+                    (Some(svc.runtime.clone()), Some(chunk))
+                } else {
+                    (None, None)
+                }
+            };
+            if let Some(chunk) = err_chunk {
+                self.emit_pty_chunk(&cfg.id, chunk);
+            }
+            if let Some(ref r) = rt_opt {
+                self.broadcast_runtime(r);
+            }
+            rt_opt
+        };
+
+        let pair = match pty_system.openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        }) {
+            Ok(p) => p,
+            Err(e) => return fail_launch(format!("Failed to open PTY: {}", e)),
+        };
+
+        let mut cmd = CommandBuilder::new(&spec.program);
+        cmd.args(&spec.args);
+        cmd.cwd(&cfg.cwd);
+        cmd.env_clear();
+        for (k, v) in base_env {
+            cmd.env(k, v);
+        }
+        cmd.env("FORCE_COLOR", "1");
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        if let Some(ref extra_env) = cfg.env {
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+        }
+        if let Some(ref extra_env) = overrides.env {
+            for (k, v) in extra_env {
+                cmd.env(k, v);
+            }
+        }
+
+        let child = match pair.slave.spawn_command(cmd) {
+            Ok(c) => c,
+            Err(e) => return fail_launch(format!("Spawn error: {}", e)),
+        };
+        drop(pair.slave);
+
+        let reader = match pair.master.try_clone_reader() {
+            Ok(r) => r,
+            Err(e) => return fail_launch(format!("Failed to attach PTY reader: {}", e)),
+        };
+        let writer = match pair.master.take_writer() {
+            Ok(w) => w,
+            Err(e) => return fail_launch(format!("Failed to attach PTY writer: {}", e)),
+        };
+
+        let pid = child.process_id();
+        let killer = child.clone_killer();
+
+        let rt = {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(svc) = guard
+                .services
+                .iter_mut()
+                .find(|s| s.config.id == cfg.id && s.generation == gen)
+            else {
+                return None;
+            };
+            svc.active_run = true;
+            svc.runtime.pid = pid;
+            svc.pty_master = Some(pair.master);
+            svc.pty_writer = Some(writer);
+            svc.pty_killer = Some(killer);
+            svc.runtime.clone()
+        };
+        self.broadcast_runtime(&rt);
+
+        self.spawn_pty_reader(cfg.id.clone(), gen, reader, false);
+        self.spawn_pty_exit_waiter(cfg.id.clone(), gen, child, exit_sig);
+        Some(rt)
+    }
+
+    fn spawn_piped_pty_reader<R: Read + Send + 'static>(
+        self: &Arc<Self>,
+        service_id: String,
+        gen: u64,
+        reader: R,
+    ) {
+        self.spawn_pty_reader(service_id, gen, reader, true);
+    }
+
+    fn spawn_pty_reader<R: Read + Send + 'static>(
+        self: &Arc<Self>,
+        service_id: String,
+        gen: u64,
+        mut reader: R,
+        normalize_lf: bool,
+    ) {
+        let mgr = Arc::clone(self);
+        thread::spawn(move || {
+            let mut buf = [0u8; 8192];
+            let mut pending_utf8: Vec<u8> = Vec::new();
+            let mut prev_was_cr = false;
+
+            while !mgr.shutdown.load(Ordering::SeqCst) {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let mut text = decode_utf8_stream(&mut pending_utf8, &buf[..n]);
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if normalize_lf {
+                            text = normalize_crlf_for_xterm(&text, &mut prev_was_cr);
+                        }
+                        let chunk_opt = {
+                            if let Ok(mut guard) = mgr.inner.lock() {
+                                guard
+                                    .services
+                                    .iter_mut()
+                                    .find(|s| s.config.id == service_id && s.generation == gen)
+                                    .map(|svc| Self::append_pty_text_locked(svc, &text))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(chunk) = chunk_opt {
+                            mgr.emit_pty_chunk(&service_id, chunk);
+                        }
+                    }
+                }
+            }
+
+            if !pending_utf8.is_empty() {
+                let mut text = String::from_utf8_lossy(&pending_utf8).into_owned();
+                if normalize_lf {
+                    text = normalize_crlf_for_xterm(&text, &mut prev_was_cr);
+                }
+                let chunk_opt = {
+                    if let Ok(mut guard) = mgr.inner.lock() {
+                        guard
+                            .services
+                            .iter_mut()
+                            .find(|s| s.config.id == service_id && s.generation == gen)
+                            .map(|svc| Self::append_pty_text_locked(svc, &text))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(chunk) = chunk_opt {
+                    mgr.emit_pty_chunk(&service_id, chunk);
+                }
+            }
+        });
+    }
+
+    fn spawn_pty_exit_waiter(
+        self: &Arc<Self>,
+        service_id: String,
+        gen: u64,
+        mut child: Box<dyn portable_pty::Child + Send + Sync>,
+        exit_sig: ExitSignal,
+    ) {
+        let mgr = Arc::clone(self);
+        thread::spawn(move || {
+            let status = child.wait().ok();
+            let code = status.as_ref().map(|s| {
+                let c = s.exit_code() as i32;
+                if c == 0 && !s.success() {
+                    1
+                } else {
+                    c
+                }
+            });
+            exit_sig.notify_exit(code);
+            mgr.finalize_child_exit(&service_id, gen, code, None);
+        });
     }
 
     fn spawn_stream_reader<R: std::io::Read + Send + 'static>(
@@ -2041,7 +2358,7 @@ impl ProcessManager {
         code: Option<i32>,
         signal_name: Option<String>,
     ) {
-        let (batch_opt, rt_opt) = {
+        let (batch_opt, pty_exit_chunk, rt_opt) = {
             let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let Some(svc) = guard
                 .services
@@ -2055,7 +2372,9 @@ impl ProcessManager {
             let stopped_at = now_ms();
             svc.active_run = false;
             svc.exit_signal = None;
-            svc.stdin_writer = None;
+            svc.pty_master = None;
+            svc.pty_writer = None;
+            svc.pty_killer = None;
             svc.runtime.pid = None;
             svc.runtime.child_pids.clear();
             svc.runtime.detected_ports.clear();
@@ -2078,14 +2397,29 @@ impl ProcessManager {
                 .started_at
                 .map(|st| format!(", {:.2}s", stopped_at.saturating_sub(st) as f64 / 1000.0))
                 .unwrap_or_default();
-            Self::append_system_line_locked(
-                svc,
-                &format!(
-                    "[processsangam] Process exited (code={}{}{})",
-                    code_label, sig_label, dur_label
-                ),
-                svc.runtime.status == ServiceStatus::Crashed,
+            let exit_msg = format!(
+                "[processsangam] Process exited (code={}{}{})",
+                code_label, sig_label, dur_label
             );
+
+            let pty_chunk = if svc.config.kind == ProcessKind::Task {
+                let color = if svc.runtime.status == ServiceStatus::Crashed {
+                    "\x1b[31m"
+                } else {
+                    "\x1b[36m"
+                };
+                Some(Self::append_pty_text_locked(
+                    svc,
+                    &format!("\r\n{}{}\x1b[0m\r\n", color, exit_msg),
+                ))
+            } else {
+                Self::append_system_line_locked(
+                    svc,
+                    &exit_msg,
+                    svc.runtime.status == ServiceStatus::Crashed,
+                );
+                None
+            };
 
             let batch = if svc.pending_batch.is_empty() {
                 None
@@ -2095,9 +2429,12 @@ impl ProcessManager {
                     lines: std::mem::take(&mut svc.pending_batch),
                 })
             };
-            (batch, Some(svc.runtime.clone()))
+            (batch, pty_chunk, Some(svc.runtime.clone()))
         };
 
+        if let Some(chunk) = pty_exit_chunk {
+            self.emit_pty_chunk(service_id, chunk);
+        }
         if let Some(batch) = batch_opt {
             self.emit_event("process:logBatch", batch);
         }
@@ -2130,14 +2467,20 @@ impl ProcessManager {
                 .map(|p| format!(" (PID {})", p))
                 .unwrap_or_default();
             let force_label = if force { " [force]" } else { "" };
-            Self::append_system_line_locked(
-                svc,
-                &format!(
-                    "[processsangam] Stopping process{}{}...",
-                    pid_label, force_label
-                ),
-                false,
+            let stop_msg = format!(
+                "[processsangam] Stopping process{}{}...",
+                pid_label, force_label
             );
+            let pty_stop_chunk = if svc.config.kind == ProcessKind::Task {
+                Some(Self::append_pty_text_locked(
+                    svc,
+                    &format!("\r\n\x1b[33m{}\x1b[0m\r\n", stop_msg),
+                ))
+            } else {
+                Self::append_system_line_locked(svc, &stop_msg, false);
+                None
+            };
+            let pty_killer = svc.pty_killer.as_ref().map(|k| k.clone_killer());
 
             let rt = svc.runtime.clone();
             let info = (
@@ -2147,14 +2490,19 @@ impl ProcessManager {
                 svc.runtime.child_pids.clone(),
                 svc.runtime.detected_ports.clone(),
                 svc.exit_signal.clone(),
+                pty_killer,
+                pty_stop_chunk,
                 rt.clone(),
             );
             drop(guard);
+            if let Some(chunk) = info.7 {
+                self.emit_pty_chunk(service_id, chunk);
+            }
             self.broadcast_runtime(&rt);
-            info
+            (info.0, info.1, info.2, info.3, info.4, info.5, info.6)
         };
 
-        let (gen, active_run, root_pid, child_pids, ports, exit_signal, _) = snap;
+        let (gen, active_run, root_pid, child_pids, ports, exit_signal, mut pty_killer) = snap;
 
         if cfg!(windows) {
             let mut known_pids: HashSet<u32> = child_pids.into_iter().filter(|&p| p > 0).collect();
@@ -2172,6 +2520,9 @@ impl ProcessManager {
                     }
                 });
                 let _h_kill = s.spawn(move || {
+                    if let Some(ref mut k) = pty_killer {
+                        let _ = k.kill();
+                    }
                     if let Some(rp) = root_pid.filter(|&p| active_run && p > 0) {
                         let pid_str = rp.to_string();
                         let _ = build_hidden_cmd("taskkill", &["/PID", &pid_str, "/T", "/F"])
@@ -2241,6 +2592,11 @@ impl ProcessManager {
 
         #[cfg(unix)]
         {
+            if force {
+                if let Some(ref mut k) = pty_killer {
+                    let _ = k.kill();
+                }
+            }
             if let Some(rp) = root_pid.filter(|&p| p > 0) {
                 let first_sig = if force { libc::SIGKILL } else { libc::SIGTERM };
                 if !signal_process_group(rp, first_sig) {
@@ -2252,6 +2608,9 @@ impl ProcessManager {
             if let Some(sig) = exit_signal {
                 let wait_ms = if force { 500 } else { 4000 };
                 if !sig.wait_timeout(Duration::from_millis(wait_ms)) {
+                    if let Some(ref mut k) = pty_killer {
+                        let _ = k.kill();
+                    }
                     if let Some(rp) = root_pid.filter(|&p| p > 0) {
                         if !signal_process_group(rp, libc::SIGKILL) {
                             unsafe {
@@ -2283,7 +2642,9 @@ impl ProcessManager {
                 return;
             };
             svc.active_run = false;
-            svc.stdin_writer = None;
+            svc.pty_master = None;
+            svc.pty_writer = None;
+            svc.pty_killer = None;
             svc.runtime.pid = None;
             svc.runtime.child_pids.clear();
             svc.runtime.detected_ports.clear();
@@ -2295,18 +2656,28 @@ impl ProcessManager {
     }
 
     pub fn kill_all_process_groups_sync(&self) {
-        if cfg!(windows) {
-            let pids: Vec<u32> = {
-                let Ok(guard) = self.inner.lock() else {
-                    return;
-                };
-                guard
-                    .services
-                    .iter()
-                    .filter(|s| s.active_run)
-                    .filter_map(|s| s.runtime.pid)
-                    .collect()
+        let (pids, killers): (Vec<u32>, Vec<Box<dyn ChildKiller + Send + Sync>>) = {
+            let Ok(guard) = self.inner.lock() else {
+                return;
             };
+            let pids = guard
+                .services
+                .iter()
+                .filter(|s| s.active_run)
+                .filter_map(|s| s.runtime.pid)
+                .collect();
+            let killers = guard
+                .services
+                .iter()
+                .filter(|s| s.active_run)
+                .filter_map(|s| s.pty_killer.as_ref().map(|k| k.clone_killer()))
+                .collect();
+            (pids, killers)
+        };
+        for mut killer in killers {
+            let _ = killer.kill();
+        }
+        if cfg!(windows) {
             for pid in pids {
                 let pid_str = pid.to_string();
                 let _ = build_hidden_cmd("taskkill", &["/PID", &pid_str, "/T", "/F"]).output();
@@ -2315,17 +2686,6 @@ impl ProcessManager {
         }
         #[cfg(unix)]
         {
-            let pids: Vec<u32> = {
-                let Ok(guard) = self.inner.lock() else {
-                    return;
-                };
-                guard
-                    .services
-                    .iter()
-                    .filter(|s| s.active_run)
-                    .filter_map(|s| s.runtime.pid)
-                    .collect()
-            };
             for pid in pids {
                 signal_process_group(pid, libc::SIGKILL);
             }
@@ -2338,12 +2698,10 @@ impl ProcessManager {
         let _ = self.start_service(service_id, None);
     }
 
-    pub fn send_stdin(
-        &self,
-        service_id: &str,
-        input: &str,
-        close_after: bool,
-    ) -> Result<(), String> {
+    pub fn pty_write(&self, service_id: &str, data: &str) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
         let mut guard = self
             .inner
             .lock()
@@ -2354,25 +2712,36 @@ impl ProcessManager {
         if !svc.active_run {
             return Err("Process is not running.".to_owned());
         }
-        if !input.is_empty() {
-            let writer = svc
-                .stdin_writer
-                .as_mut()
-                .ok_or_else(|| "This process is not accepting interactive input (stdin is closed).".to_owned())?;
-            let payload = if input.ends_with('\n') || input.ends_with('\r') {
-                input.to_owned()
-            } else {
-                format!("{}\n", input)
-            };
-            writer
-                .write_all(payload.as_bytes())
-                .map_err(|e| format!("Failed to write to stdin: {}", e))?;
-            writer
-                .flush()
-                .map_err(|e| format!("Failed to flush stdin: {}", e))?;
-        }
-        if close_after {
-            svc.stdin_writer = None;
+        let writer = svc
+            .pty_writer
+            .as_mut()
+            .ok_or_else(|| "This process does not have an interactive terminal.".to_owned())?;
+        writer
+            .write_all(data.as_bytes())
+            .map_err(|e| format!("Failed to write to terminal: {}", e))?;
+        writer
+            .flush()
+            .map_err(|e| format!("Failed to flush terminal: {}", e))?;
+        Ok(())
+    }
+
+    pub fn pty_resize(&self, service_id: &str, cols: u16, rows: u16) -> Result<(), String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "Process manager lock failed.".to_owned())?;
+        let Some(svc) = guard.services.iter().find(|s| s.config.id == service_id) else {
+            return Ok(());
+        };
+        if let Some(ref master) = svc.pty_master {
+            master
+                .resize(PtySize {
+                    rows: rows.max(2),
+                    cols: cols.max(2),
+                    pixel_width: 0,
+                    pixel_height: 0,
+                })
+                .map_err(|e| format!("Failed to resize terminal: {}", e))?;
         }
         Ok(())
     }
@@ -2779,6 +3148,56 @@ fn resolve_initial_storage_state(
     state
 }
 
+fn decode_utf8_stream(pending: &mut Vec<u8>, chunk: &[u8]) -> String {
+    pending.extend_from_slice(chunk);
+    let mut out = String::new();
+    loop {
+        match std::str::from_utf8(pending) {
+            Ok(valid) => {
+                out.push_str(valid);
+                pending.clear();
+                break;
+            }
+            Err(e) => {
+                let valid_up_to = e.valid_up_to();
+                if valid_up_to > 0 {
+                    if let Ok(prefix) = std::str::from_utf8(&pending[..valid_up_to]) {
+                        out.push_str(prefix);
+                    }
+                }
+                if let Some(err_len) = e.error_len() {
+                    out.push('\u{FFFD}');
+                    pending.drain(..valid_up_to + err_len);
+                    if pending.is_empty() {
+                        break;
+                    }
+                } else {
+                    pending.drain(..valid_up_to);
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn normalize_crlf_for_xterm(text: &str, prev_was_cr: &mut bool) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    for ch in text.chars() {
+        if ch == '\n' {
+            if !*prev_was_cr {
+                out.push('\r');
+            }
+            out.push('\n');
+            *prev_was_cr = false;
+        } else {
+            out.push(ch);
+            *prev_was_cr = ch == '\r';
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2849,6 +3268,8 @@ mod tests {
                 command: None,
                 stdin_input: Some("hello-from-stdin".to_owned()),
                 env: None,
+                cols: None,
+                rows: None,
             }),
         );
         assert!(started.is_some());
@@ -2872,15 +3293,15 @@ mod tests {
         }
         let snap = finished.expect("task did not finish in time");
         assert_eq!(snap.runtime.exit_code, Some(0));
-        let logs = manager.get_logs("task1");
-        let joined = logs
+        let history = manager.get_pty_history("task1");
+        let joined = history
             .iter()
-            .map(|l| l.raw.as_str())
+            .map(|c| c.data.as_str())
             .collect::<Vec<_>>()
-            .join("\n");
+            .join("");
         assert!(
             joined.contains("hello-from-stdin"),
-            "expected piped stdin in logs, got:\n{}",
+            "expected piped stdin in PTY output, got:\n{}",
             joined
         );
         manager.dispose();
@@ -2999,20 +3420,30 @@ mod tests {
     }
 
     #[test]
-    fn task_accepts_interactive_stdin_until_eof() {
-        let dir = temp_test_dir("interactive");
+    fn task_pty_streams_partial_prompt_and_accepts_inline_input() {
+        let dir = temp_test_dir("pty-inline");
         let cwd = dir.to_string_lossy().into_owned();
-        let command = if cfg!(windows) { "more" } else { "cat" };
+        let (shell, command) = if cfg!(windows) {
+            (
+                "powershell",
+                "$p = Read-Host 'Enter DB secret'; Write-Output \"GOT:$p\"",
+            )
+        } else {
+            (
+                "sh",
+                "printf 'Enter DB secret: '; IFS= read -r p; printf '\\nGOT:%s\\n' \"$p\"",
+            )
+        };
         let payload = serde_json::json!([
             {
                 "id": "task3",
-                "name": "Interactive",
+                "name": "Interactive PTY",
                 "group": "Test",
                 "type": "shell",
                 "command": command,
                 "cwd": cwd,
                 "kind": "task",
-                "shell": "auto"
+                "shell": shell
             }
         ]);
         fs::write(
@@ -3022,32 +3453,40 @@ mod tests {
         .unwrap();
         let manager = ProcessManager::new(dir.clone(), None);
         let started = manager
-            .start_service("task3", None)
+            .start_service(
+                "task3",
+                Some(RunOverrides {
+                    cols: Some(100),
+                    rows: Some(30),
+                    ..Default::default()
+                }),
+            )
             .expect("task should start");
         assert_eq!(started.status, ServiceStatus::Running);
 
-        thread::sleep(Duration::from_millis(200));
-        let mid = manager
-            .get_snapshots()
-            .into_iter()
-            .find(|s| s.config.id == "task3")
-            .unwrap();
-        assert_eq!(
-            mid.runtime.status,
-            ServiceStatus::Running,
-            "task should wait on open stdin"
-        );
+        // Wait until the partial prompt arrives (no trailing newline required!).
+        let mut saw_prompt = false;
+        for _ in 0..120 {
+            thread::sleep(Duration::from_millis(50));
+            let text: String = manager
+                .get_pty_history("task3")
+                .into_iter()
+                .map(|c| c.data)
+                .collect();
+            if text.contains("Enter DB secret") {
+                saw_prompt = true;
+                break;
+            }
+        }
+        assert!(saw_prompt, "expected inline prompt before EOF/newline");
 
+        manager.pty_resize("task3", 120, 40).expect("pty resize");
         manager
-            .send_stdin("task3", "hello-interactive", false)
-            .expect("write stdin");
-        thread::sleep(Duration::from_millis(150));
-        manager
-            .send_stdin("task3", "", true)
-            .expect("close stdin");
+            .pty_write("task3", "s3cr3t-pw\r")
+            .expect("write inline input");
 
         let mut finished = None;
-        for _ in 0..120 {
+        for _ in 0..160 {
             thread::sleep(Duration::from_millis(50));
             if let Some(snap) = manager
                 .get_snapshots()
@@ -3063,20 +3502,19 @@ mod tests {
                 }
             }
         }
-        let snap = finished.expect("task did not finish after EOF");
+        let snap = finished.expect("task did not finish after inline input");
         assert_eq!(snap.runtime.exit_code, Some(0));
-        let logs = manager.get_logs("task3");
-        let joined = logs
-            .iter()
-            .map(|l| l.raw.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let joined: String = manager
+            .get_pty_history("task3")
+            .into_iter()
+            .map(|c| c.data)
+            .collect();
         assert!(
-            joined.contains("hello-interactive"),
-            "expected interactive input in logs, got:\n{}",
+            joined.contains("GOT:s3cr3t-pw"),
+            "expected echoed result in PTY history, got:\n{}",
             joined
         );
-        assert!(manager.send_stdin("task3", "too late", false).is_err());
+        assert!(manager.pty_write("task3", "too late\r").is_err());
         manager.dispose();
         let _ = fs::remove_dir_all(&dir);
     }

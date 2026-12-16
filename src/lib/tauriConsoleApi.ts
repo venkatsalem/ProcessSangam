@@ -10,6 +10,8 @@ import type {
   LogBatchEvent,
   LogClearedEvent,
   LogLine,
+  PtyChunk,
+  PtyOutputEvent,
   RunOverrides,
   ServiceConfig,
   ServiceRuntimeState,
@@ -152,6 +154,10 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
       return invoke<LogLine[]>('get_logs', { serviceId });
     },
 
+    getPtyHistory(serviceId: string) {
+      return invoke<PtyChunk[]>('get_pty_history', { serviceId });
+    },
+
     upsertService(input) {
       return invoke<ServiceSnapshot>('upsert_service', { input });
     },
@@ -182,8 +188,12 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
       });
     },
 
-    sendStdin(serviceId: string, input: string, closeAfter?: boolean) {
-      return invoke<void>('send_stdin', { serviceId, input, closeAfter });
+    ptyWrite(serviceId: string, data: string) {
+      return invoke<void>('pty_write', { serviceId, data });
+    },
+
+    ptyResize(serviceId: string, cols: number, rows: number) {
+      return invoke<void>('pty_resize', { serviceId, cols, rows });
     },
 
     stopService(serviceId: string, force?: boolean) {
@@ -317,6 +327,10 @@ export async function createTauriConsoleApi(): Promise<MultiServiceConsoleApi> {
 
     onLogBatch(callback: (event: LogBatchEvent) => void) {
       return safeListen<LogBatchEvent>('process:logBatch', callback);
+    },
+
+    onPtyOutput(callback: (event: PtyOutputEvent) => void) {
+      return safeListen<PtyOutputEvent>('process:ptyOutput', callback);
     },
 
     onLogCleared(callback: (event: LogClearedEvent) => void) {

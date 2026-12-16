@@ -1,6 +1,7 @@
 import React, {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState
@@ -14,6 +15,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Clipboard,
   Clock,
   Copy,
   Download,
@@ -24,7 +26,6 @@ import {
   Play,
   RotateCw,
   Search,
-  Send,
   Skull,
   Square,
   Terminal,
@@ -33,7 +34,12 @@ import {
   WrapText,
   X
 } from 'lucide-react';
-import { LogLine, ServiceConfig, ServiceSnapshot } from '../../shared/types';
+import {
+  LogLine,
+  PtyChunk,
+  ServiceConfig,
+  ServiceSnapshot
+} from '../../shared/types';
 import {
   commandPreview,
   extractConfigParams,
@@ -44,13 +50,18 @@ import {
   taskStateLabel
 } from '../utils/commandTemplate';
 import { shortcutLabel } from '../utils/platform';
+import { CommandTerminal, CommandTerminalHandle } from './CommandTerminal';
 
 interface ConsolePaneProps {
   snapshot: ServiceSnapshot | null;
   logs: LogLine[];
+  ptyChunks?: PtyChunk[];
+  ptyClearCounter?: number;
+  isDark?: boolean;
   isPopout?: boolean;
   consoleFont?: string;
   consoleFontSize?: number;
+  onTerminalDimensionsChange?: (cols: number, rows: number) => void;
   onStart: (id: string) => void;
   onStop: (id: string, force?: boolean) => void;
   onRestart: (id: string) => void;
@@ -107,9 +118,13 @@ function buildSearchRegex(
 export const ConsolePane: React.FC<ConsolePaneProps> = ({
   snapshot,
   logs,
+  ptyChunks = [],
+  ptyClearCounter = 0,
+  isDark = true,
   isPopout = false,
   consoleFont,
   consoleFontSize = 12.5,
+  onTerminalDimensionsChange,
   onStart,
   onStop,
   onRestart,
@@ -124,6 +139,7 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
 }) => {
   const [scrollLocked, setScrollLocked] = useState(false);
   const [userScrolledUp, setUserScrolledUp] = useState(false);
+  const [termAtBottom, setTermAtBottom] = useState(true);
   const [wrapLines, setWrapLines] = useState(true);
   const [showTimestamps, setShowTimestamps] = useState(false);
   const [levelFilter, setLevelFilter] = useState<LevelFilter>('all');
@@ -134,11 +150,12 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   const [useRegex, setUseRegex] = useState(false);
   const [grepFilterOnly, setGrepFilterOnly] = useState(false);
   const [activeMatchIdx, setActiveMatchIdx] = useState(0);
+  const [termSearchInfo, setTermSearchInfo] = useState<{
+    resultIndex: number;
+    resultCount: number;
+  }>({ resultIndex: -1, resultCount: 0 });
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
-  const [stdinValue, setStdinValue] = useState('');
-  const [stdinSending, setStdinSending] = useState(false);
-  const [stdinError, setStdinError] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -146,14 +163,17 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
     selectedText: string;
     selectedLines: string[];
     clickedLine: LogLine | null;
+    isTerminal?: boolean;
   } | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const terminalRef = useRef<CommandTerminalHandle | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const contextMenuRef = useRef<HTMLDivElement | null>(null);
   const lastLogCountRef = useRef(0);
 
   const serviceId = snapshot?.config.id ?? null;
+  const isTaskSelected = snapshot ? isTaskConfig(snapshot.config) : false;
 
   // Live uptime ticker while process is active
   useEffect(() => {
@@ -167,12 +187,28 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   useEffect(() => {
     setUserScrolledUp(false);
     setScrollLocked(false);
+    setTermAtBottom(true);
     setActiveMatchIdx(0);
+    setTermSearchInfo({ resultIndex: -1, resultCount: 0 });
     setContextMenu(null);
     lastLogCountRef.current = 0;
-    setStdinValue('');
-    setStdinError(null);
   }, [serviceId]);
+
+  useLayoutEffect(() => {
+    if (!contextMenu || !contextMenuRef.current) return;
+    const rect = contextMenuRef.current.getBoundingClientRect();
+    let nx = contextMenu.x;
+    let ny = contextMenu.y;
+    if (rect.right > window.innerWidth - 8) {
+      nx = Math.max(8, window.innerWidth - rect.width - 8);
+    }
+    if (rect.bottom > window.innerHeight - 8) {
+      ny = Math.max(8, window.innerHeight - rect.height - 8);
+    }
+    if (nx !== contextMenu.x || ny !== contextMenu.y) {
+      setContextMenu((cur) => (cur ? { ...cur, x: nx, y: ny } : null));
+    }
+  }, [contextMenu]);
 
   useEffect(() => {
     if (!contextMenu) return;
@@ -217,6 +253,21 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   );
 
   const searchInvalid = Boolean(searchQuery && useRegex && !searchRegex);
+
+  // Trigger incremental xterm search when query/options change in terminal mode
+  useEffect(() => {
+    if (!isTaskSelected) return;
+    if (!searchOpen || !searchQuery || searchInvalid) {
+      terminalRef.current?.clearSearch();
+      setTermSearchInfo({ resultIndex: -1, resultCount: 0 });
+      return;
+    }
+    terminalRef.current?.findNext(searchQuery, {
+      caseSensitive,
+      regex: useRegex,
+      incremental: true
+    });
+  }, [isTaskSelected, searchOpen, searchQuery, caseSensitive, useRegex, searchInvalid]);
 
   const filteredLogs = useMemo(() => {
     return logs.filter((line) => {
@@ -332,6 +383,16 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   };
 
   const jumpToMatch = (direction: 1 | -1) => {
+    if (isTaskSelected) {
+      if (!searchQuery || searchInvalid) return;
+      const opts = { caseSensitive, regex: useRegex };
+      if (direction === 1) {
+        terminalRef.current?.findNext(searchQuery, opts);
+      } else {
+        terminalRef.current?.findPrevious(searchQuery, opts);
+      }
+      return;
+    }
     if (matchRowIndices.length === 0) return;
     setScrollLocked(true);
     const nextIdx =
@@ -432,6 +493,13 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   };
 
   const copyAllVisible = () => {
+    if (isTaskSelected) {
+      const text = terminalRef.current?.getPlainText() ?? '';
+      if (!text) return;
+      onCopyText(text, 'terminal output');
+      markCopied('all-log');
+      return;
+    }
     if (filteredLogs.length === 0) return;
     onCopyText(
       filteredLogs.map((l) => l.raw).join('\n'),
@@ -488,24 +556,15 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
     : runtime.status;
   const dotState = isTask ? taskState : runtime.status;
   const taskParamCount = isTask ? extractConfigParams(config).length : 0;
-
-  const submitStdin = async (closeAfter: boolean) => {
-    if (!isTask || !isActive) return;
-    setStdinSending(true);
-    setStdinError(null);
-    try {
-      await window.serviceConsole.sendStdin(
-        config.id,
-        closeAfter ? '' : stdinValue,
-        closeAfter
-      );
-      if (!closeAfter) setStdinValue('');
-    } catch (err) {
-      setStdinError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setStdinSending(false);
-    }
-  };
+  const hasOutput = isTask ? ptyChunks.length > 0 : logs.length > 0;
+  const searchMatchCount = isTask ? termSearchInfo.resultCount : matchRowIndices.length;
+  const searchMatchPos = isTask
+    ? termSearchInfo.resultIndex >= 0
+      ? termSearchInfo.resultIndex + 1
+      : 0
+    : matchRowIndices.length === 0
+      ? 0
+      : activeMatchIdx + 1;
 
   return (
     <main className="console-pane">
@@ -759,70 +818,100 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
       {/* IntelliJ Console Toolbar */}
       <div className="console-toolbar">
         <div className="toolbar-left">
-          <button
-            type="button"
-            className={`tool-btn ${!scrollLocked ? 'active' : 'locked'}`}
-            onClick={() => {
-              if (scrollLocked) resumeAutoScroll();
-              else setScrollLocked(true);
-            }}
-            title={
-              scrollLocked
-                ? 'Scroll is locked — click to resume auto-scrolling'
-                : 'Auto-scrolling to latest output — click to lock scroll'
-            }
-          >
-            {scrollLocked ? <Lock size={13} /> : <Unlock size={13} />}
-            {scrollLocked ? 'Scroll Locked' : 'Auto-Scroll'}
-          </button>
+          {isTask ? (
+            <>
+              <span
+                className={`inline-term-status ${isActive ? 'is-live' : ''}`}
+                title={
+                  isActive
+                    ? 'Interactive inline terminal — type directly in the console below (Ctrl+C to interrupt)'
+                    : 'Inline terminal output'
+                }
+              >
+                <Terminal size={12} />
+                {isActive
+                  ? 'Interactive Terminal · Type directly below'
+                  : 'Inline Terminal'}
+              </span>
+              {!termAtBottom && (
+                <button
+                  type="button"
+                  className="tool-btn"
+                  onClick={() => terminalRef.current?.scrollToBottom()}
+                >
+                  <ArrowDownToLine size={13} />
+                  Bottom
+                </button>
+              )}
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                className={`tool-btn ${!scrollLocked ? 'active' : 'locked'}`}
+                onClick={() => {
+                  if (scrollLocked) resumeAutoScroll();
+                  else setScrollLocked(true);
+                }}
+                title={
+                  scrollLocked
+                    ? 'Scroll is locked — click to resume auto-scrolling'
+                    : 'Auto-scrolling to latest output — click to lock scroll'
+                }
+              >
+                {scrollLocked ? <Lock size={13} /> : <Unlock size={13} />}
+                {scrollLocked ? 'Scroll Locked' : 'Auto-Scroll'}
+              </button>
 
-          <button
-            type="button"
-            className={`tool-btn ${wrapLines ? 'active' : ''}`}
-            onClick={() => setWrapLines((w) => !w)}
-            title="Toggle soft line wrapping"
-          >
-            <WrapText size={13} />
-            Wrap
-          </button>
+              <button
+                type="button"
+                className={`tool-btn ${wrapLines ? 'active' : ''}`}
+                onClick={() => setWrapLines((w) => !w)}
+                title="Toggle soft line wrapping"
+              >
+                <WrapText size={13} />
+                Wrap
+              </button>
 
-          <button
-            type="button"
-            className={`tool-btn ${showTimestamps ? 'active' : ''}`}
-            onClick={() => setShowTimestamps((t) => !t)}
-            title="Show/hide timestamps"
-          >
-            <Clock size={13} />
-            Time
-          </button>
+              <button
+                type="button"
+                className={`tool-btn ${showTimestamps ? 'active' : ''}`}
+                onClick={() => setShowTimestamps((t) => !t)}
+                title="Show/hide timestamps"
+              >
+                <Clock size={13} />
+                Time
+              </button>
 
-          <div className="toolbar-divider" />
+              <div className="toolbar-divider" />
 
-          <button
-            type="button"
-            className={`tool-btn ${levelFilter === 'all' ? 'active' : ''}`}
-            onClick={() => setLevelFilter('all')}
-          >
-            All ({logs.length})
-          </button>
-          <button
-            type="button"
-            className={`tool-btn ${levelFilter === 'errors' ? 'active-err' : ''}`}
-            onClick={() => setLevelFilter('errors')}
-          >
-            Errors ({runtime.errorCount})
-          </button>
-          <button
-            type="button"
-            className={`tool-btn ${levelFilter === 'warn_err' ? 'active-warn' : ''}`}
-            onClick={() => setLevelFilter('warn_err')}
-          >
-            Warn+Err ({runtime.warnCount + runtime.errorCount})
-          </button>
+              <button
+                type="button"
+                className={`tool-btn ${levelFilter === 'all' ? 'active' : ''}`}
+                onClick={() => setLevelFilter('all')}
+              >
+                All ({logs.length})
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${levelFilter === 'errors' ? 'active-err' : ''}`}
+                onClick={() => setLevelFilter('errors')}
+              >
+                Errors ({runtime.errorCount})
+              </button>
+              <button
+                type="button"
+                className={`tool-btn ${levelFilter === 'warn_err' ? 'active-warn' : ''}`}
+                onClick={() => setLevelFilter('warn_err')}
+              >
+                Warn+Err ({runtime.warnCount + runtime.errorCount})
+              </button>
+            </>
+          )}
         </div>
 
         <div className="toolbar-right">
-          {errorStartIndices.length > 0 && (
+          {!isTask && errorStartIndices.length > 0 && (
             <div className="error-nav-group">
               <button
                 type="button"
@@ -845,38 +934,42 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
             </div>
           )}
 
-          <button
-            type="button"
-            className="tool-btn"
-            disabled={runtime.errorCount === 0}
-            onClick={copyLastError}
-            title="Copy the most recent error and its stack trace"
-          >
-            {copiedId === 'last-err' ? (
-              <Check size={13} />
-            ) : (
-              <AlertTriangle size={13} />
-            )}
-            Copy Last Error
-          </button>
+          {!isTask && (
+            <>
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={runtime.errorCount === 0}
+                onClick={copyLastError}
+                title="Copy the most recent error and its stack trace"
+              >
+                {copiedId === 'last-err' ? (
+                  <Check size={13} />
+                ) : (
+                  <AlertTriangle size={13} />
+                )}
+                Copy Last Error
+              </button>
+
+              <button
+                type="button"
+                className="tool-btn"
+                disabled={runtime.errorCount === 0}
+                onClick={copyAllErrors}
+                title="Copy all error blocks in this console"
+              >
+                {copiedId === 'all-err' ? <Check size={13} /> : <Copy size={13} />}
+                Copy Errors
+              </button>
+            </>
+          )}
 
           <button
             type="button"
             className="tool-btn"
-            disabled={runtime.errorCount === 0}
-            onClick={copyAllErrors}
-            title="Copy all error blocks in this console"
-          >
-            {copiedId === 'all-err' ? <Check size={13} /> : <Copy size={13} />}
-            Copy Errors
-          </button>
-
-          <button
-            type="button"
-            className="tool-btn"
-            disabled={filteredLogs.length === 0}
+            disabled={isTask ? !hasOutput : filteredLogs.length === 0}
             onClick={copyAllVisible}
-            title="Copy visible console lines"
+            title={isTask ? 'Copy terminal output' : 'Copy visible console lines'}
           >
             {copiedId === 'all-log' ? <Check size={13} /> : <Copy size={13} />}
             Copy Log
@@ -885,10 +978,13 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
           <button
             type="button"
             className="tool-btn"
-            disabled={logs.length === 0}
-            onClick={() =>
-              onSaveLog(config.name, logs.map((l) => l.raw).join('\n'))
-            }
+            disabled={!hasOutput}
+            onClick={() => {
+              const content = isTask
+                ? terminalRef.current?.getPlainText() ?? ''
+                : logs.map((l) => l.raw).join('\n');
+              if (content) onSaveLog(config.name, content);
+            }}
             title="Export full log to a file"
           >
             <Download size={13} />
@@ -903,6 +999,8 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
                 const next = !open;
                 if (next) {
                   requestAnimationFrame(() => searchInputRef.current?.focus());
+                } else if (isTask) {
+                  terminalRef.current?.clearSearch();
                 }
                 return next;
               });
@@ -914,54 +1012,6 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
           </button>
         </div>
       </div>
-
-      {/* Interactive stdin bar for running one-off commands */}
-      {isTask && isActive && (
-        <div className="console-stdin-bar">
-          <span className="stdin-label" title="Send input to the running process">
-            <Terminal size={12} />
-            Stdin
-          </span>
-          <input
-            type="text"
-            className="stdin-input mono-input"
-            value={stdinValue}
-            onChange={(e) => {
-              setStdinValue(e.target.value);
-              if (stdinError) setStdinError(null);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void submitStdin(false);
-              }
-            }}
-            placeholder="Type a response and press Enter (e.g. password, confirmation, Kafka message)..."
-            spellCheck={false}
-            autoComplete="off"
-          />
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs"
-            disabled={stdinSending}
-            onClick={() => void submitStdin(false)}
-            title="Send this line to the process's stdin (Enter)"
-          >
-            <Send size={11} />
-            Send
-          </button>
-          <button
-            type="button"
-            className="btn btn-secondary btn-xs"
-            disabled={stdinSending}
-            onClick={() => void submitStdin(true)}
-            title="Close stdin and send EOF (Ctrl+D equivalent)"
-          >
-            EOF
-          </button>
-          {stdinError && <span className="stdin-error">{stdinError}</span>}
-        </div>
-      )}
 
       {/* Find / Grep Bar */}
       {searchOpen && (
@@ -982,9 +1032,13 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
                   jumpToMatch(e.shiftKey ? -1 : 1);
                 } else if (e.key === 'Escape') {
                   setSearchOpen(false);
+                  if (isTask) {
+                    terminalRef.current?.clearSearch();
+                    terminalRef.current?.focus();
+                  }
                 }
               }}
-              placeholder="Search console logs (Enter = next, Shift+Enter = prev)..."
+              placeholder="Search console output (Enter = next, Shift+Enter = prev)..."
             />
             {searchQuery && (
               <button
@@ -1015,28 +1069,32 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
             .*
           </button>
 
-          <button
-            type="button"
-            className={`tool-btn ${grepFilterOnly ? 'active' : ''}`}
-            onClick={() => setGrepFilterOnly((g) => !g)}
-            title="Grep mode: show only matching lines"
-          >
-            <Filter size={12} />
-            Filter Only
-          </button>
+          {!isTask && (
+            <button
+              type="button"
+              className={`tool-btn ${grepFilterOnly ? 'active' : ''}`}
+              onClick={() => setGrepFilterOnly((g) => !g)}
+              title="Grep mode: show only matching lines"
+            >
+              <Filter size={12} />
+              Filter Only
+            </button>
+          )}
 
           <span className="match-counter">
             {searchInvalid
               ? 'Invalid regex'
               : searchQuery
-                ? `${matchRowIndices.length === 0 ? 0 : activeMatchIdx + 1} / ${matchRowIndices.length}`
+                ? searchMatchCount === -1
+                  ? '1000+ matches'
+                  : `${searchMatchPos} / ${searchMatchCount}`
                 : '0 matches'}
           </span>
 
           <button
             type="button"
             className="icon-btn-xs"
-            disabled={matchRowIndices.length === 0}
+            disabled={searchMatchCount === 0}
             onClick={() => jumpToMatch(-1)}
             title="Previous match (Shift+Enter)"
           >
@@ -1045,7 +1103,7 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
           <button
             type="button"
             className="icon-btn-xs"
-            disabled={matchRowIndices.length === 0}
+            disabled={searchMatchCount === 0}
             onClick={() => jumpToMatch(1)}
             title="Next match (Enter)"
           >
@@ -1054,7 +1112,13 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
           <button
             type="button"
             className="icon-btn-xs"
-            onClick={() => setSearchOpen(false)}
+            onClick={() => {
+              setSearchOpen(false);
+              if (isTask) {
+                terminalRef.current?.clearSearch();
+                terminalRef.current?.focus();
+              }
+            }}
             title="Close Find bar (Esc)"
           >
             <X size={14} />
@@ -1062,9 +1126,66 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
         </div>
       )}
 
-      {/* Console Log Viewport */}
+      {/* Console Log Viewport / Inline Terminal */}
       <div className="console-viewport-wrap">
-        <div
+        {isTask ? (
+          <>
+            <CommandTerminal
+              ref={terminalRef}
+              serviceId={config.id}
+              chunks={ptyChunks}
+              clearCounter={ptyClearCounter}
+              isActive={isActive}
+              isDark={isDark}
+              consoleFont={consoleFont}
+              consoleFontSize={consoleFontSize}
+              onData={(data) => {
+                void window.serviceConsole.ptyWrite(config.id, data);
+              }}
+              onResize={(cols, rows) => {
+                onTerminalDimensionsChange?.(cols, rows);
+                if (isActive) {
+                  void window.serviceConsole.ptyResize(config.id, cols, rows);
+                }
+              }}
+              onCopyText={onCopyText}
+              onScrollStateChange={setTermAtBottom}
+              onSearchResultsChange={setTermSearchInfo}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                const sel = terminalRef.current?.getSelection() ?? '';
+                setContextMenu({
+                  x: e.clientX,
+                  y: e.clientY,
+                  selectedText: sel,
+                  selectedLines: [],
+                  clickedLine: null,
+                  isTerminal: true
+                });
+              }}
+            />
+            {ptyChunks.length === 0 && !isActive && (
+              <div className="terminal-empty-overlay">
+                <span>
+                  Click <strong>Run</strong> above (or press{' '}
+                  <kbd>{shortcutLabel('K')}</kbd>) to execute this command in an
+                  inline interactive terminal.
+                </span>
+              </div>
+            )}
+            {!termAtBottom && ptyChunks.length > 0 && (
+              <button
+                type="button"
+                className="jump-bottom-pill"
+                onClick={() => terminalRef.current?.scrollToBottom()}
+              >
+                <ArrowDownToLine size={13} />
+                Jump to Bottom
+              </button>
+            )}
+          </>
+        ) : (
+          <div
           ref={scrollContainerRef}
           className={`console-viewport ${wrapLines ? 'wrap-on' : 'wrap-off'}`}
           style={{
@@ -1177,9 +1298,10 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
               })}
             </div>
           )}
-        </div>
+          </div>
+        )}
 
-        {!isAutoFollow && filteredLogs.length > 0 && (
+        {!isTask && !isAutoFollow && filteredLogs.length > 0 && (
           <button
             type="button"
             className="jump-bottom-pill"
@@ -1212,7 +1334,70 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
               <span className="context-menu-shortcut">{shortcutLabel('C')}</span>
             </button>
 
-            {contextMenu.selectedLines.length > 0 && (
+            {contextMenu.isTerminal && (
+              <>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  disabled={!isActive}
+                  onClick={() => {
+                    setContextMenu(null);
+                    void navigator.clipboard
+                      .readText()
+                      .then((text) => {
+                        if (text) terminalRef.current?.pasteText(text);
+                      })
+                      .catch(() => {});
+                  }}
+                >
+                  <Clipboard size={14} />
+                  <span className="context-menu-label">Paste</span>
+                  <span className="context-menu-shortcut">{shortcutLabel('V')}</span>
+                </button>
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    setContextMenu(null);
+                    terminalRef.current?.selectAll();
+                  }}
+                >
+                  <Copy size={14} />
+                  <span className="context-menu-label">Select All</span>
+                </button>
+                {isActive && (
+                  <>
+                    <div className="context-menu-divider" />
+                    <button
+                      type="button"
+                      className="context-menu-item"
+                      onClick={() => {
+                        setContextMenu(null);
+                        void window.serviceConsole.ptyWrite(config.id, '\x03');
+                        terminalRef.current?.focus();
+                      }}
+                    >
+                      <Square size={14} />
+                      <span className="context-menu-label">Send Ctrl+C (Interrupt)</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="context-menu-item"
+                      onClick={() => {
+                        setContextMenu(null);
+                        void window.serviceConsole.ptyWrite(config.id, '\x04');
+                        terminalRef.current?.focus();
+                      }}
+                    >
+                      <Terminal size={14} />
+                      <span className="context-menu-label">Send Ctrl+D (EOF)</span>
+                    </button>
+                  </>
+                )}
+              </>
+            )}
+
+            {!contextMenu.isTerminal && contextMenu.selectedLines.length > 0 && (
               <button
                 type="button"
                 className="context-menu-item"
@@ -1234,20 +1419,21 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
               </button>
             )}
 
-            {contextMenu.clickedLine?.errorBlockId !== undefined && (
-              <button
-                type="button"
-                className="context-menu-item"
-                onClick={() => {
-                  const blockId = contextMenu.clickedLine!.errorBlockId!;
-                  setContextMenu(null);
-                  copyErrorBlock(blockId);
-                }}
-              >
-                <AlertTriangle size={14} />
-                <span className="context-menu-label">Copy Error Block</span>
-              </button>
-            )}
+            {!contextMenu.isTerminal &&
+              contextMenu.clickedLine?.errorBlockId !== undefined && (
+                <button
+                  type="button"
+                  className="context-menu-item"
+                  onClick={() => {
+                    const blockId = contextMenu.clickedLine!.errorBlockId!;
+                    setContextMenu(null);
+                    copyErrorBlock(blockId);
+                  }}
+                >
+                  <AlertTriangle size={14} />
+                  <span className="context-menu-label">Copy Error Block</span>
+                </button>
+              )}
 
             <div className="context-menu-divider" />
 
@@ -1271,14 +1457,16 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
             <button
               type="button"
               className="context-menu-item"
-              disabled={logs.length === 0}
+              disabled={!hasOutput}
               onClick={() => {
                 setContextMenu(null);
                 onClear(config.id);
               }}
             >
               <Trash2 size={14} />
-              <span className="context-menu-label">Clear Console</span>
+              <span className="context-menu-label">
+                {isTask ? 'Clear Terminal' : 'Clear Console'}
+              </span>
             </button>
           </div>
         )}

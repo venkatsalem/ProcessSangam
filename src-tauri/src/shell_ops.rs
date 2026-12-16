@@ -713,15 +713,13 @@ pub fn build_launch_spec(cfg: &ServiceConfig, command_text: &str) -> Result<Laun
         }
         ShellKind::Powershell => {
             let program = resolve_powershell_executable()?;
-            Ok(LaunchSpec {
-                program,
-                args: vec![
-                    "-NoProfile".to_owned(),
-                    "-NonInteractive".to_owned(),
-                    "-EncodedCommand".to_owned(),
-                    encode_utf16le_base64(command_text),
-                ],
-            })
+            let mut args = vec!["-NoProfile".to_owned()];
+            if cfg.kind != crate::types::ProcessKind::Task {
+                args.push("-NonInteractive".to_owned());
+            }
+            args.push("-EncodedCommand".to_owned());
+            args.push(encode_utf16le_base64(command_text));
+            Ok(LaunchSpec { program, args })
         }
         ShellKind::Cmd => {
             let program = resolve_cmd_executable()?;

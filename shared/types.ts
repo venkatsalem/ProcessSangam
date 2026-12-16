@@ -69,6 +69,18 @@ export interface RunOverrides {
   command?: string;
   stdinInput?: string;
   env?: Record<string, string>;
+  cols?: number;
+  rows?: number;
+}
+
+export interface PtyChunk {
+  seq: number;
+  data: string;
+}
+
+export interface PtyOutputEvent {
+  serviceId: string;
+  chunks: PtyChunk[];
 }
 
 export interface ServiceRuntimeState {

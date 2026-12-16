@@ -19,8 +19,8 @@ use crate::process_manager::ProcessManager;
 use crate::shell_ops::write_file_atomic;
 use crate::types::{
     ActionResult, AppBootstrapData, ConfigStorageState, DiscoveredServiceCandidate, KillPortResult,
-    LogLine, RunOverrides, ServiceConfig, ServiceRuntimeState, ServiceSnapshot, UpsertServiceInput,
-    WorkspaceSwitchResult,
+    LogLine, PtyChunk, RunOverrides, ServiceConfig, ServiceRuntimeState, ServiceSnapshot,
+    UpsertServiceInput, WorkspaceSwitchResult,
 };
 use crate::workspace_scanner::scan_folder_for_services;
 
@@ -142,6 +142,11 @@ fn get_logs(state: State<'_, AppRuntimeState>, service_id: String) -> Vec<LogLin
 }
 
 #[tauri::command]
+fn get_pty_history(state: State<'_, AppRuntimeState>, service_id: String) -> Vec<PtyChunk> {
+    state.manager.get_pty_history(&service_id)
+}
+
+#[tauri::command]
 fn upsert_service(
     state: State<'_, AppRuntimeState>,
     input: UpsertServiceInput,
@@ -188,15 +193,22 @@ fn run_in_terminal(
 }
 
 #[tauri::command]
-fn send_stdin(
+fn pty_write(
     state: State<'_, AppRuntimeState>,
     service_id: String,
-    input: String,
-    close_after: Option<bool>,
+    data: String,
 ) -> Result<(), String> {
-    state
-        .manager
-        .send_stdin(&service_id, &input, close_after.unwrap_or(false))
+    state.manager.pty_write(&service_id, &data)
+}
+
+#[tauri::command]
+fn pty_resize(
+    state: State<'_, AppRuntimeState>,
+    service_id: String,
+    cols: u16,
+    rows: u16,
+) -> Result<(), String> {
+    state.manager.pty_resize(&service_id, cols, rows)
 }
 
 #[tauri::command]
@@ -486,12 +498,14 @@ pub fn run() {
             save_copy_to_workspace,
             remove_recent_workspace,
             get_logs,
+            get_pty_history,
             upsert_service,
             delete_service,
             reorder_service,
             start_service,
             run_in_terminal,
-            send_stdin,
+            pty_write,
+            pty_resize,
             stop_service,
             restart_service,
             clear_logs,

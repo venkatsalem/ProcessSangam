@@ -23,6 +23,7 @@ dirs = "6"
 regex = "1"
 rand = "0.8"
 arboard = "3"
+portable-pty = "0.8"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

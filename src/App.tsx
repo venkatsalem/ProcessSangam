@@ -27,6 +27,7 @@ import {
 import {
   ConfigStorageState,
   LogLine,
+  PtyChunk,
   RunOverrides,
   ServiceConfig,
   ServiceSnapshot,
@@ -58,6 +59,31 @@ import {
 } from './utils/commandTemplate';
 
 const MAX_RENDERER_LINES = 25_000;
+const MAX_RENDERER_PTY_CHARS = 2 * 1024 * 1024;
+
+function capPtyChunks(chunks: PtyChunk[]): PtyChunk[] {
+  let total = 0;
+  for (const c of chunks) total += c.data.length;
+  if (total <= MAX_RENDERER_PTY_CHARS || chunks.length <= 1) return chunks;
+  let start = 0;
+  while (start < chunks.length - 1 && total > MAX_RENDERER_PTY_CHARS) {
+    total -= chunks[start].data.length;
+    start += 1;
+  }
+  return chunks.slice(start);
+}
+
+function appendPtyChunks(existing: PtyChunk[], incoming: PtyChunk[]): PtyChunk[] {
+  const lastSeq = existing.length > 0 ? existing[existing.length - 1].seq : 0;
+  let start = 0;
+  while (start < incoming.length && incoming[start].seq <= lastSeq) start += 1;
+  if (start === incoming.length) return existing;
+  return capPtyChunks(existing.concat(start === 0 ? incoming : incoming.slice(start)));
+}
+
+function mergePtyHistory(history: PtyChunk[], live: PtyChunk[]): PtyChunk[] {
+  return appendPtyChunks(capPtyChunks(history), live);
+}
 
 function capLines(lines: LogLine[]): LogLine[] {
   return lines.length > MAX_RENDERER_LINES
@@ -107,6 +133,12 @@ export const App: React.FC = () => {
   const [logsByService, setLogsByService] = useState<Record<string, LogLine[]>>(
     {}
   );
+  const [ptyByService, setPtyByService] = useState<Record<string, PtyChunk[]>>(
+    {}
+  );
+  const [clearCounterByService, setClearCounterByService] = useState<
+    Record<string, number>
+  >({});
 
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
@@ -143,6 +175,11 @@ export const App: React.FC = () => {
 
   const toastTimerRef = useRef<number | null>(null);
   const fetchedLogIdsRef = useRef<Set<string>>(new Set());
+  const fetchedPtyIdsRef = useRef<Set<string>>(new Set());
+  const terminalSizeRef = useRef<{ cols: number; rows: number }>({
+    cols: 120,
+    rows: 32
+  });
   const storageMenuRef = useRef<HTMLDivElement | null>(null);
   const prevTaskStatusRef = useRef<Map<string, string>>(new Map());
 
@@ -227,13 +264,24 @@ export const App: React.FC = () => {
       setSelectedServiceId(initialId);
 
       if (initialId) {
-        fetchedLogIdsRef.current.add(initialId);
-        const initialLogs = await window.serviceConsole.getLogs(initialId);
-        if (!mounted) return;
-        setLogsByService((prev) => ({
-          ...prev,
-          [initialId]: mergeHistory(initialLogs, prev[initialId] ?? [])
-        }));
+        const initialSnap = data.services.find((s) => s.config.id === initialId);
+        if (initialSnap && isTaskConfig(initialSnap.config)) {
+          fetchedPtyIdsRef.current.add(initialId);
+          const history = await window.serviceConsole.getPtyHistory(initialId);
+          if (!mounted) return;
+          setPtyByService((prev) => ({
+            ...prev,
+            [initialId]: mergePtyHistory(history, prev[initialId] ?? [])
+          }));
+        } else {
+          fetchedLogIdsRef.current.add(initialId);
+          const initialLogs = await window.serviceConsole.getLogs(initialId);
+          if (!mounted) return;
+          setLogsByService((prev) => ({
+            ...prev,
+            [initialId]: mergeHistory(initialLogs, prev[initialId] ?? [])
+          }));
+        }
       }
     });
 
@@ -265,8 +313,21 @@ export const App: React.FC = () => {
       });
     });
 
+    const offPtyOutput = window.serviceConsole.onPtyOutput((evt) => {
+      setPtyByService((prev) => {
+        const existing = prev[evt.serviceId] ?? [];
+        const next = appendPtyChunks(existing, evt.chunks);
+        return next === existing ? prev : { ...prev, [evt.serviceId]: next };
+      });
+    });
+
     const offCleared = window.serviceConsole.onLogCleared(({ serviceId }) => {
       setLogsByService((prev) => ({ ...prev, [serviceId]: [] }));
+      setPtyByService((prev) => ({ ...prev, [serviceId]: [] }));
+      setClearCounterByService((prev) => ({
+        ...prev,
+        [serviceId]: (prev[serviceId] ?? 0) + 1
+      }));
     });
 
     const offAppError = window.serviceConsole.onAppError((message) => {
@@ -279,6 +340,7 @@ export const App: React.FC = () => {
       offStorage();
       offRuntime();
       offLogBatch();
+      offPtyOutput();
       offCleared();
       offAppError();
     };
@@ -304,23 +366,43 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('mousedown', onPointerDown);
   }, [storageMenuOpen]);
 
-  // Load log history on demand when selecting a service
-  const handleSelectService = useCallback(async (id: string) => {
-    setSelectedServiceId(id);
-    if (!fetchedLogIdsRef.current.has(id)) {
-      fetchedLogIdsRef.current.add(id);
-      try {
-        const history = await window.serviceConsole.getLogs(id);
-        setLogsByService((prev) => ({
-          ...prev,
-          [id]: mergeHistory(history, prev[id] ?? [])
-        }));
-      } catch {
-        // Allow a retry next time the service is selected
-        fetchedLogIdsRef.current.delete(id);
+  // Load log / PTY history on demand when selecting a service or command
+  const handleSelectService = useCallback(
+    async (id: string) => {
+      setSelectedServiceId(id);
+      const snap = services.find((s) => s.config.id === id);
+      if (snap && isTaskConfig(snap.config)) {
+        if (!fetchedPtyIdsRef.current.has(id)) {
+          fetchedPtyIdsRef.current.add(id);
+          try {
+            const history = await window.serviceConsole.getPtyHistory(id);
+            setPtyByService((prev) => ({
+              ...prev,
+              [id]: mergePtyHistory(history, prev[id] ?? [])
+            }));
+          } catch {
+            fetchedPtyIdsRef.current.delete(id);
+          }
+        }
+        return;
       }
-    }
-  }, []);
+
+      if (!fetchedLogIdsRef.current.has(id)) {
+        fetchedLogIdsRef.current.add(id);
+        try {
+          const history = await window.serviceConsole.getLogs(id);
+          setLogsByService((prev) => ({
+            ...prev,
+            [id]: mergeHistory(history, prev[id] ?? [])
+          }));
+        } catch {
+          // Allow a retry next time the service is selected
+          fetchedLogIdsRef.current.delete(id);
+        }
+      }
+    },
+    [services]
+  );
 
   const handleCopyText = useCallback(
     async (text: string, label: string) => {
@@ -371,7 +453,14 @@ export const App: React.FC = () => {
       }
       await window.serviceConsole.deleteService(id);
       fetchedLogIdsRef.current.delete(id);
+      fetchedPtyIdsRef.current.delete(id);
       setLogsByService((prev) => {
+        if (!(id in prev)) return prev;
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      setPtyByService((prev) => {
         if (!(id in prev)) return prev;
         const next = { ...prev };
         delete next[id];
@@ -411,6 +500,12 @@ export const App: React.FC = () => {
   const activeLogs = activeServiceId
     ? logsByService[activeServiceId] ?? []
     : [];
+  const activePtyChunks = activeServiceId
+    ? ptyByService[activeServiceId] ?? []
+    : [];
+  const activePtyClearCounter = activeServiceId
+    ? clearCounterByService[activeServiceId] ?? 0
+    : 0;
 
   const serviceItems = useMemo(
     () => services.filter((s) => !isTaskConfig(s.config)),
@@ -480,7 +575,10 @@ export const App: React.FC = () => {
     (res: WorkspaceSwitchResult | null) => {
       if (!res) return;
       fetchedLogIdsRef.current.clear();
+      fetchedPtyIdsRef.current.clear();
       setLogsByService({});
+      setPtyByService({});
+      setClearCounterByService({});
       setStorage(res.storage);
       setServices(res.services);
       setSelectedServiceId(res.services[0]?.config.id ?? null);
@@ -587,10 +685,15 @@ export const App: React.FC = () => {
       setSidebarTab('commands');
       void handleSelectService(cfg.id);
       if (values) saveParamHistory(cfg.id, values);
+      const runOverrides: RunOverrides = {
+        ...overrides,
+        cols: overrides?.cols ?? terminalSizeRef.current.cols,
+        rows: overrides?.rows ?? terminalSizeRef.current.rows
+      };
       try {
         const rt = await window.serviceConsole.startService(
           cfg.id,
-          overrides
+          runOverrides
         );
         if (!rt) {
           showToast(`Command "${cfg.name}" was not found`, 'error');
@@ -767,9 +870,15 @@ export const App: React.FC = () => {
           <ConsolePane
             snapshot={activeSnapshot}
             logs={activeLogs}
+            ptyChunks={activePtyChunks}
+            ptyClearCounter={activePtyClearCounter}
+            isDark={effectiveDark}
             isPopout
             consoleFont={fontPreferences.consoleFont}
             consoleFontSize={fontPreferences.consoleFontSize}
+            onTerminalDimensionsChange={(cols, rows) => {
+              terminalSizeRef.current = { cols, rows };
+            }}
             onStart={handleConsoleStart}
             onStop={(id, force) =>
               void window.serviceConsole.stopService(id, force)
@@ -1169,8 +1278,14 @@ export const App: React.FC = () => {
         <ConsolePane
           snapshot={activeSnapshot}
           logs={activeLogs}
+          ptyChunks={activePtyChunks}
+          ptyClearCounter={activePtyClearCounter}
+          isDark={effectiveDark}
           consoleFont={fontPreferences.consoleFont}
           consoleFontSize={fontPreferences.consoleFontSize}
+          onTerminalDimensionsChange={(cols, rows) => {
+            terminalSizeRef.current = { cols, rows };
+          }}
           onStart={handleConsoleStart}
           onStop={(id, force) =>
             void window.serviceConsole.stopService(id, force)

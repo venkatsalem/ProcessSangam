@@ -98,6 +98,16 @@ const LIGHT_THEME: ITheme = {
   brightWhite: '#111827'
 };
 
+function buildTerminalTheme(isDark: boolean, isActive: boolean): ITheme {
+  const base = isDark ? DARK_THEME : LIGHT_THEME;
+  if (isActive) return base;
+  return {
+    ...base,
+    cursor: 'transparent',
+    cursorAccent: 'transparent'
+  };
+}
+
 const SEARCH_DECORATIONS = {
   matchBackground: '#eab308',
   matchOverviewRuler: '#eab308',
@@ -192,7 +202,7 @@ export const CommandTerminal = forwardRef<
       const term = new XTerm({
         cursorBlink: isActiveRef.current,
         cursorStyle: 'block',
-        cursorInactiveStyle: 'outline',
+        cursorInactiveStyle: 'none',
         fontSize: consoleFontSize,
         fontFamily:
           consoleFont ||
@@ -200,7 +210,7 @@ export const CommandTerminal = forwardRef<
         scrollback: 10000,
         convertEol: false,
         allowProposedApi: true,
-        theme: isDark ? DARK_THEME : LIGHT_THEME
+        theme: buildTerminalTheme(isDark, isActiveRef.current)
       });
 
       const fitAddon = new FitAddon();
@@ -306,8 +316,8 @@ export const CommandTerminal = forwardRef<
     useEffect(() => {
       const term = termRef.current;
       if (!term) return;
-      term.options.theme = isDark ? DARK_THEME : LIGHT_THEME;
-    }, [isDark]);
+      term.options.theme = buildTerminalTheme(isDark, isActive);
+    }, [isDark, isActive]);
 
     useEffect(() => {
       const term = termRef.current;
@@ -323,6 +333,7 @@ export const CommandTerminal = forwardRef<
       const term = termRef.current;
       if (!term) return;
       term.options.cursorBlink = isActive;
+      term.write(isActive ? '\x1b[?25h' : '\x1b[?25l');
       if (isActive) {
         requestAnimationFrame(() => {
           fitTerminal();
@@ -354,8 +365,11 @@ export const CommandTerminal = forwardRef<
           writtenSeqRef.current = chunk.seq;
         }
       }
+      if (!isActive) {
+        term.write('\x1b[?25l');
+      }
       notifyScrollState();
-    }, [serviceId, chunks, clearCounter, notifyScrollState]);
+    }, [serviceId, chunks, clearCounter, isActive, notifyScrollState]);
 
     useImperativeHandle(
       ref,

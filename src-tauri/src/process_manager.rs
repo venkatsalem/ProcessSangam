@@ -1876,7 +1876,7 @@ impl ProcessManager {
                 if cfg.kind == ProcessKind::Task {
                     let prefix = if svc.pty_chunks.is_empty() { "" } else { "\r\n" };
                     let banner = format!(
-                        "{}\x1b[36m[processsangam] {} \"{}\" in {}\r\n> {}\x1b[0m\r\n",
+                        "{}\x1b[?25h\x1b[36m[processsangam] {} \"{}\" in {}\r\n> {}\x1b[0m\r\n",
                         prefix, verb, cfg.name, cfg.cwd, display_cmd
                     );
                     Some(Self::append_pty_text_locked(svc, &banner))
@@ -2406,17 +2406,17 @@ impl ProcessManager {
                 let rule = "────────────────────────────────────────────────────────────";
                 let formatted = if svc.runtime.status == ServiceStatus::Crashed {
                     format!(
-                        "\r\n\x1b[2;31m{}\x1b[0m\r\n\x1b[1;31m✗ Failed\x1b[0m\x1b[31m (exit {}{}{})\x1b[0m\r\n",
+                        "\r\n\x1b[2;31m{}\x1b[0m\r\n\x1b[1;31m✗ Failed\x1b[0m\x1b[31m (exit {}{}{})\x1b[0m\x1b[?25l\r\n",
                         rule, code_label, sig_label, dur_label
                     )
                 } else if was_stopped {
                     format!(
-                        "\r\n\x1b[2;33m{}\x1b[0m\r\n\x1b[1;33m■ Stopped\x1b[0m\x1b[33m (exit {}{}{})\x1b[0m\r\n",
+                        "\r\n\x1b[2;33m{}\x1b[0m\r\n\x1b[1;33m■ Stopped\x1b[0m\x1b[33m (exit {}{}{})\x1b[0m\x1b[?25l\r\n",
                         rule, code_label, sig_label, dur_label
                     )
                 } else {
                     format!(
-                        "\r\n\x1b[2;32m{}\x1b[0m\r\n\x1b[1;32m✓ Succeeded\x1b[0m\x1b[32m (exit {}{})\x1b[0m\r\n",
+                        "\r\n\x1b[2;32m{}\x1b[0m\r\n\x1b[1;32m✓ Succeeded\x1b[0m\x1b[32m (exit {}{})\x1b[0m\x1b[?25l\r\n",
                         rule, code_label, dur_label
                     )
                 };

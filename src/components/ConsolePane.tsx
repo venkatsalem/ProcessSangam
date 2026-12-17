@@ -13,6 +13,7 @@ import {
   ArrowDownToLine,
   ArrowUp,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clipboard,
@@ -32,7 +33,8 @@ import {
   Trash2,
   Unlock,
   WrapText,
-  X
+  X,
+  XCircle
 } from 'lucide-react';
 import {
   LogLine,
@@ -156,6 +158,9 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
   }>({ resultIndex: -1, resultCount: 0 });
 
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [dismissedBannerKey, setDismissedBannerKey] = useState<string | null>(
+    null
+  );
   const [nowTick, setNowTick] = useState(() => Date.now());
   const [contextMenu, setContextMenu] = useState<{
     x: number;
@@ -565,16 +570,30 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
     : matchRowIndices.length === 0
       ? 0
       : activeMatchIdx + 1;
+  const resultBannerKey =
+    runtime.stoppedAt !== null ? `${config.id}:${runtime.stoppedAt}` : null;
+  const showResultBanner =
+    Boolean(resultBannerKey) &&
+    dismissedBannerKey !== resultBannerKey &&
+    !isActive &&
+    !isStopping &&
+    ((isTask && (taskState === 'succeeded' || taskState === 'failed')) ||
+      (!isTask && runtime.status === 'crashed'));
+  const resultIsFailure = isTask
+    ? taskState === 'failed'
+    : runtime.status === 'crashed';
 
   return (
     <main className="console-pane">
       {/* Header Bar */}
-      <div className="console-header">
+      <div className={`console-header header-state-${badgeState}`}>
         <div className="console-title-group">
           <div className="console-title-row">
             <span className={`status-dot dot-${dotState}`} />
             <h2 className="console-service-name">{config.name}</h2>
             <span className={`status-badge badge-${badgeState}`}>
+              {badgeState === 'succeeded' && <CheckCircle2 size={12} />}
+              {badgeState === 'crashed' && <XCircle size={12} />}
               {isTask
                 ? taskStateLabel(taskState, runtime)
                 : runtime.status.toUpperCase()}
@@ -1471,6 +1490,55 @@ export const ConsolePane: React.FC<ConsolePaneProps> = ({
           </div>
         )}
       </div>
+
+      {showResultBanner && (
+        <div
+          className={`console-result-banner ${resultIsFailure ? 'is-failure' : 'is-success'}`}
+          role="status"
+        >
+          <div className="result-banner-main">
+            {resultIsFailure ? (
+              <XCircle size={16} className="result-banner-icon" />
+            ) : (
+              <CheckCircle2 size={16} className="result-banner-icon" />
+            )}
+            <span className="result-banner-title">
+              {isTask
+                ? resultIsFailure
+                  ? `Command failed${runtime.exitCode !== null ? ` (exit ${runtime.exitCode})` : ''}`
+                  : `Command succeeded (exit ${runtime.exitCode ?? 0})`
+                : `Process crashed${runtime.exitCode !== null ? ` (exit ${runtime.exitCode})` : ''}`}
+            </span>
+            <span className="result-banner-meta">
+              {runDurationMs !== null ? `${formatDurationMs(runDurationMs)} · ` : ''}
+              finished at{' '}
+              {new Date(runtime.stoppedAt!).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+                second: '2-digit'
+              })}
+            </span>
+          </div>
+          <div className="result-banner-actions">
+            <button
+              type="button"
+              className={`btn btn-xs ${resultIsFailure && isTask && config.dangerous ? 'btn-danger' : 'btn-secondary'}`}
+              onClick={() => onStart(config.id)}
+            >
+              <Play size={12} />
+              {isTask ? 'Run Again' : 'Start Again'}
+            </button>
+            <button
+              type="button"
+              className="icon-btn-xs"
+              title="Dismiss notification bar"
+              onClick={() => setDismissedBannerKey(resultBannerKey)}
+            >
+              <X size={13} />
+            </button>
+          </div>
+        </div>
+      )}
     </main>
   );
 };

@@ -53,6 +53,7 @@ import {
 import { fileManagerName, pathsEqual } from './utils/platform';
 import {
   extractConfigParams,
+  formatDurationMs,
   isTaskConfig,
   saveLastRun,
   saveParamHistory
@@ -546,7 +547,7 @@ export const App: React.FC = () => {
     [runningServices]
   );
 
-  // Persist last-run summaries for one-off commands in localStorage.
+  // Persist last-run summaries for one-off commands in localStorage and notify if finished in background.
   useEffect(() => {
     const prev = prevTaskStatusRef.current;
     for (const snap of services) {
@@ -560,16 +561,29 @@ export const App: React.FC = () => {
         snap.runtime.stoppedAt !== null
       ) {
         const exitCode = snap.runtime.exitCode ?? null;
+        const durationMs = Math.max(
+          0,
+          snap.runtime.stoppedAt - snap.runtime.startedAt
+        );
+        const succeeded = exitCode === 0;
         saveLastRun(snap.config.id, {
           at: snap.runtime.stoppedAt,
           exitCode,
-          durationMs: Math.max(0, snap.runtime.stoppedAt - snap.runtime.startedAt),
-          status: exitCode === 0 ? 'succeeded' : 'failed'
+          durationMs,
+          status: succeeded ? 'succeeded' : 'failed'
         });
+        if (activeServiceId !== snap.config.id) {
+          showToast(
+            succeeded
+              ? `"${snap.config.name}" succeeded (${formatDurationMs(durationMs)})`
+              : `"${snap.config.name}" failed (exit ${exitCode ?? -1})`,
+            succeeded ? 'success' : 'error'
+          );
+        }
       }
       prev.set(snap.config.id, status);
     }
-  }, [services]);
+  }, [services, activeServiceId, showToast]);
 
   const applySwitchResult = useCallback(
     (res: WorkspaceSwitchResult | null) => {

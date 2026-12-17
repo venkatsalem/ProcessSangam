@@ -2403,15 +2403,24 @@ impl ProcessManager {
             );
 
             let pty_chunk = if svc.config.kind == ProcessKind::Task {
-                let color = if svc.runtime.status == ServiceStatus::Crashed {
-                    "\x1b[31m"
+                let rule = "────────────────────────────────────────────────────────────";
+                let formatted = if svc.runtime.status == ServiceStatus::Crashed {
+                    format!(
+                        "\r\n\x1b[2;31m{}\x1b[0m\r\n\x1b[1;31m✗ Failed\x1b[0m\x1b[31m (exit {}{}{})\x1b[0m\r\n",
+                        rule, code_label, sig_label, dur_label
+                    )
+                } else if was_stopped {
+                    format!(
+                        "\r\n\x1b[2;33m{}\x1b[0m\r\n\x1b[1;33m■ Stopped\x1b[0m\x1b[33m (exit {}{}{})\x1b[0m\r\n",
+                        rule, code_label, sig_label, dur_label
+                    )
                 } else {
-                    "\x1b[36m"
+                    format!(
+                        "\r\n\x1b[2;32m{}\x1b[0m\r\n\x1b[1;32m✓ Succeeded\x1b[0m\x1b[32m (exit {}{})\x1b[0m\r\n",
+                        rule, code_label, dur_label
+                    )
                 };
-                Some(Self::append_pty_text_locked(
-                    svc,
-                    &format!("\r\n{}{}\x1b[0m\r\n", color, exit_msg),
-                ))
+                Some(Self::append_pty_text_locked(svc, &formatted))
             } else {
                 Self::append_system_line_locked(
                     svc,

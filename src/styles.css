@@ -1082,10 +1082,27 @@ textarea {
 }
 
 .status-badge {
-  padding: 1px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
   border-radius: 999px;
   font-size: 0.808rem;
   font-weight: 600;
+}
+
+.console-header.header-state-running,
+.console-header.header-state-succeeded {
+  box-shadow: inset 0 2px 0 0 var(--green);
+}
+
+.console-header.header-state-crashed {
+  box-shadow: inset 0 2px 0 0 var(--red);
+}
+
+.console-header.header-state-starting,
+.console-header.header-state-stopping {
+  box-shadow: inset 0 2px 0 0 var(--amber);
 }
 
 .badge-stopped {
@@ -2429,4 +2446,63 @@ textarea {
   color: var(--text-secondary);
   font-family: var(--font-ui);
   font-size: 0.846rem;
+}
+
+/* Completion banner at bottom of console pane */
+.console-result-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-top: 2px solid var(--border);
+  font-size: 0.923rem;
+}
+
+.console-result-banner.is-success {
+  background: var(--green-bg);
+  border-top-color: var(--green);
+}
+
+.console-result-banner.is-failure {
+  background: var(--red-bg);
+  border-top-color: var(--red);
+}
+
+.result-banner-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.console-result-banner.is-success .result-banner-icon,
+.console-result-banner.is-success .result-banner-title {
+  color: var(--green);
+}
+
+.console-result-banner.is-failure .result-banner-icon,
+.console-result-banner.is-failure .result-banner-title {
+  color: var(--red);
+}
+
+.result-banner-icon {
+  flex-shrink: 0;
+}
+
+.result-banner-title {
+  font-weight: 600;
+}
+
+.result-banner-meta {
+  color: var(--text-secondary);
+  font-size: 0.846rem;
+}
+
+.result-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
